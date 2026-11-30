@@ -43,6 +43,14 @@ STAGE=train ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 - **Where:** the guard lives in `training/corruptions/stochastic_region_dropout.redraw_if_truncated` and is used by both the fit (`forced_branch`) and training.
 - **Configs:** it is enabled by the fit config's `end_truncation_guard`, which stores `max_end_truncation_mm` in the fitted config. Configs without that key are unchanged.
 
+**Dropout size fix** (2026-11-30), the second addition:
+- **The bug:** the seed voxel carries a +4 score boost, so for small removed fractions the seed component's threshold search often jumps from the seed alone straight to a region many times too large. It then kept the 1-voxel seed, and the absolute 0.08 fraction window accepted it.
+- **How often:** 1-voxel dropouts were 12% for Lung_R, 31% for Esophagus, 54% for Heart and 87% for Liver.
+- **The fix:** the fit config's `dropout_component_calibration` sets:
+  - `region_search: priority_flood`, which grows the seed-connected region to the exact target size, highest score first;
+  - `removed_fraction_relative_tolerance: 0.5`.
+- **Scope:** configs without these keys are unchanged. Lung_L, Lung_R, Heart and Esophagus were fitted and trained without the fix.
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

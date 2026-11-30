@@ -93,6 +93,11 @@ def main() -> None:
     # end segment off. Reject draws that shorten the S/I extent by more than the ROI's
     # real p95 endpoint error (no effect where corruptions never do that).
     fit["end_truncation_guard"] = {"enabled": True, "quantile": 0.95, "min_mm": 3.0, "max_redraws": 8}
+    # Dropout fix: the threshold search could return the 1-voxel seed, which the absolute
+    # 0.08 fraction window accepted (87% of Liver draws, 54% Heart). Grow the region to
+    # the exact target size and check it relative to the target instead.
+    fit.setdefault("dropout_component_calibration", {}).update(
+        {"region_search": "priority_flood", "removed_fraction_relative_tolerance": 0.5})
     fit["output"] = {"directory": str(fit_dir),
                      "recommended_experiment_name": f"dino_shape_stochastic_region_dropout_{roi}_metric_fit_{args.fit_suffix}"}
     fit_path = fit_dir / "config.yaml"

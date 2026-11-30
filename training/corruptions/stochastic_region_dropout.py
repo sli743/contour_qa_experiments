@@ -218,6 +218,49 @@ def _best_seed_component_for_fraction(score: np.ndarray, target: np.ndarray, see
     return best_region, float(best_threshold), float(best_error / max(target_voxels, 1))
 
 
+def _priority_flood_region(score: np.ndarray, target: np.ndarray, seed: Sequence[int],
+                           target_fraction: float, target_voxels: int) -> Tuple[np.ndarray, float, float]:
+    """Grow the seed-connected region to exactly the requested size, highest score first.
+
+    Equivalent to the seed component of a super-level set of the minimax-path score,
+    stopped at the requested volume. The threshold search above cannot stop inside a
+    jump: the seed carries a +4 boost, so for small fractions the seed component often
+    goes from the seed voxel alone straight to a region many times too large, and the
+    1-voxel seed was then kept as the "closest" proposal (and accepted by the absolute
+    fraction tolerance). Returns (region, last accepted score, |size error| / target).
+    """
+    import heapq
+
+    shape = target.shape
+    nz, ny, nx = (int(v) for v in shape)
+    sz = ny * nx
+    flat_score = score.ravel()
+    flat_target = target.ravel()
+    desired = max(1, int(round(float(target_fraction) * max(int(target_voxels), 1))))
+    region = np.zeros(target.size, dtype=bool)
+    seen = np.zeros(target.size, dtype=bool)
+    start = int(np.ravel_multi_index(tuple(int(v) for v in seed), shape))
+    if not flat_target[start]:
+        return region.reshape(shape), float("nan"), 1.0
+    heap = [(-float(flat_score[start]), start)]
+    seen[start] = True
+    n = 0
+    level = float(flat_score[start])
+    while heap and n < desired:
+        neg, i = heapq.heappop(heap)
+        region[i] = True
+        n += 1
+        level = min(level, -neg)
+        z, rem = divmod(i, sz)
+        y, x = divmod(rem, nx)
+        for j, ok in ((i - sz, z > 0), (i + sz, z < nz - 1), (i - nx, y > 0),
+                      (i + nx, y < ny - 1), (i - 1, x > 0), (i + 1, x < nx - 1)):
+            if ok and flat_target[j] and not seen[j]:
+                seen[j] = True
+                heapq.heappush(heap, (-float(flat_score[j]), j))
+    return region.reshape(shape), level, abs(n - desired) / max(int(target_voxels), 1)
+
+
 def _boundary(mask: np.ndarray) -> np.ndarray:
     eroded = ndimage.binary_erosion(mask, structure=_STRUCTURE_6, border_value=0)
     return mask & ~eroded
@@ -337,6 +380,11 @@ def stochastic_region_dropout(
     max_remaining_components = int(spec.get("max_remaining_components", 1))
     max_extra_remaining_components = spec.get("max_extra_remaining_components")
     threshold_search_steps = int(spec.get("threshold_search_steps", 8))
+    # Opt-in fix (absent keys keep earlier configs bit-identical): grow the region to the
+    # exact target size, and judge the realized size relative to the target, not with an
+    # absolute fraction window that is larger than most targets.
+    region_search = str(spec.get("region_search", "threshold"))
+    relative_tolerance = spec.get("removed_fraction_relative_tolerance")
 
     profile = {
         "dropout_timing_invariant_seconds": invariant_seconds,
@@ -375,9 +423,14 @@ def stochastic_region_dropout(
         # Reuse one random field and search threshold values for the requested
         # seed-connected volume instead of regenerating whole fields repeatedly.
         t0 = time.perf_counter()
-        region, threshold, fraction_search_error = _best_seed_component_for_fraction(
-            score, target, seed, target_fraction, target_voxels, threshold_search_steps
-        )
+        if region_search == "priority_flood":
+            region, threshold, fraction_search_error = _priority_flood_region(
+                score, target, seed, target_fraction, target_voxels
+            )
+        else:
+            region, threshold, fraction_search_error = _best_seed_component_for_fraction(
+                score, target, seed, target_fraction, target_voxels, threshold_search_steps
+            )
         profile["dropout_timing_component_seconds"] += time.perf_counter() - t0
         removed_voxels = int(region.sum())
         removed_fraction = removed_voxels / max(target_voxels, 1)
@@ -386,7 +439,10 @@ def stochastic_region_dropout(
         reasons = []
         if removed_voxels == 0:
             reasons.append("empty_removed_region")
-        if abs(removed_fraction - target_fraction) > fraction_tolerance:
+        if relative_tolerance is not None:
+            if abs(removed_fraction - target_fraction) > float(relative_tolerance) * max(target_fraction, 1e-12):
+                reasons.append("removed_fraction_outside_relative_tolerance")
+        elif abs(removed_fraction - target_fraction) > fraction_tolerance:
             reasons.append("removed_fraction_outside_tolerance")
         if reasons:
             for reason in reasons:

@@ -288,6 +288,11 @@ def calibrate_dropout_from_real_components(
     # leave the generator's defaults, i.e. the Lung_L v3 behaviour).
     if "seed_on_largest_component" in calibration_cfg:
         drop["seed_on_largest_component"] = bool(calibration_cfg["seed_on_largest_component"])
+    # Exact-size region growth + relative size check (opt-in; fixes 1-voxel dropouts).
+    if "region_search" in calibration_cfg:
+        drop["region_search"] = str(calibration_cfg["region_search"])
+    if "removed_fraction_relative_tolerance" in calibration_cfg:
+        drop["removed_fraction_relative_tolerance"] = float(calibration_cfg["removed_fraction_relative_tolerance"])
     if "max_extra_remaining_components" in calibration_cfg:
         drop["max_extra_remaining_components"] = int(calibration_cfg["max_extra_remaining_components"])
     out.setdefault("study_metadata", {})["dropout_component_calibration"] = summary
