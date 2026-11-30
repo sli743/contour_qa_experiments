@@ -51,6 +51,12 @@ STAGE=train ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
   - `removed_fraction_relative_tolerance: 0.5`.
 - **Scope:** configs without these keys are unchanged. Lung_L, Lung_R, Heart and Esophagus were fitted and trained without the fix.
 
+To redo an ROI that is already trained (for example with the dropout fix), run a new version next to v1. The fit goes to `*_fit_v3method_v2`, and the studies to `*_family_validated_v2` and `*_ct_contour_nsrqa_v2`:
+```bash
+VERSION=v2 STAGE=prep  ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+VERSION=v2 STAGE=train ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

@@ -24,7 +24,8 @@ set -euo pipefail
 #     evals, per-seed scoring, then pooled region detection -> <roi>_ct_contour_nsrqa_v1
 #
 # Options: SEEDS ("91 92 93"), WITH_CT_ONLY (0), EXCLUDE (patient ids, after inspection),
-# ARRAY_LIMIT, DESIGN=full for the whole 2x2 instead of the core pair.
+# ARRAY_LIMIT, DESIGN=full for the whole 2x2 instead of the core pair, VERSION (v1).
+#   VERSION=v2 STAGE=prep ROI=Heart ...  -> *_v3method_v2 fit, *_family_validated_v2, *_ct_contour_nsrqa_v2
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
 STAGE="${STAGE:?set STAGE=prep or STAGE=train}"
@@ -32,8 +33,12 @@ ROI="${ROI:?set ROI, e.g. Heart}"
 ROI_LC="${ROI,,}"
 SCRATCH="${SCRATCH:-/scratch/shaohan/contour_QA}"
 TEMPORAL_STUDY="${TEMPORAL_STUDY:-${SCRATCH}/all_roi_NSRQA_month_temporal_study}"
-V3_STUDY="${V3_STUDY:-${SCRATCH}/${ROI_LC}_nsrqa_month_temporal_family_validated_v1}"
-CT_STUDY="${CT_STUDY:-${SCRATCH}/${ROI_LC}_ct_contour_nsrqa_v1}"
+# VERSION=v2 (etc.) runs a fresh fit + contour study + CT study next to an already
+# trained v1 (e.g. after a corruption fix) instead of REFIT, which refuses once models exist.
+VERSION="${VERSION:-v1}"
+if [[ "${VERSION}" == "v1" ]]; then FIT_SUFFIX="${FIT_SUFFIX:-v3method}"; else FIT_SUFFIX="${FIT_SUFFIX:-v3method_${VERSION}}"; fi
+V3_STUDY="${V3_STUDY:-${SCRATCH}/${ROI_LC}_nsrqa_month_temporal_family_validated_${VERSION}}"
+CT_STUDY="${CT_STUDY:-${SCRATCH}/${ROI_LC}_ct_contour_nsrqa_${VERSION}}"
 AUDIT_DIR="${AUDIT_DIR:-${SCRATCH}/${ROI_LC}_fov_clipping_audit_v1}"
 RAW_DATA_ROOT="${RAW_DATA_ROOT:-/home/shaohan/radformation-data/data}"
 TAG="${ROI_LC:0:6}"
@@ -44,7 +49,7 @@ export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 jobid() { printf '%s' "$1" | cut -d';' -f1; }
 
 # GROUP PROFILE START_CONFIG EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
-CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}")"
+CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}")"
 eval "${CFG_VARS}"
 echo "${ROI}: group ${GROUP}, profile ${PROFILE}; truth depth ${TRUTH_T} mm, region core >= ${MIN_REGION_ML} mL, positive >= ${POSITIVE_ML} mL; score depths ${DEPTHS}"
 
@@ -57,7 +62,7 @@ if [[ "${STAGE}" == "prep" ]]; then
     mv "${FIT_DIR}" "${FIT_DIR}_${STAMP}"
     mv "${V3_STUDY}" "${V3_STUDY}_${STAMP}"
     echo "Moved the previous fit and contour study to *_${STAMP}"
-    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}")"
+    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}")"
     eval "${CFG_VARS}"
   fi
   mkdir -p "${AUDIT_DIR}" "${V3_STUDY}/logs"
@@ -102,7 +107,7 @@ Submitted ${ROI} stage prep
   severity fit     ${FIT} -> ${FIT_DIR} (report + example bank)
   contour prepare  ${PREP} -> ${V3_STUDY} (month3_actual_autoseg_preprocess_audit.json)
 Check the crop audit and the fit before training, then:
-  STAGE=train ROI=${ROI} bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+  STAGE=train ROI=${ROI} VERSION=${VERSION} bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 EOF
   exit 0
 fi
