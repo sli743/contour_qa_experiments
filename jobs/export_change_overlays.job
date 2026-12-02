@@ -1,0 +1,29 @@
+#!/bin/bash
+#SBATCH --job-name=chg_overlay
+#SBATCH -p hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=02:00:00
+
+set -euo pipefail
+
+# What a QA model changes on chosen cases (CPU, minutes): PNG overlays, NIfTIs, region table.
+#   sbatch jobs/export_change_overlays.job      (defaults: Liver v1 C1I1 false alarms + true finds)
+#   sbatch --export=ALL,ROI=Esophagus,STUDY=/scratch/.../esophagus_ct_contour_nsrqa_v2,PATIENTS="35 133",T=3,MIN_REGION_ML=0.1 jobs/export_change_overlays.job
+# Output: ${OUTPUT_DIR}/report.md, regions.csv, cases.csv, png/, nifti/
+
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+ROI="${ROI:-Liver}"
+STUDY="${STUDY:-/scratch/shaohan/contour_QA/liver_ct_contour_nsrqa_v1}"
+PATIENTS="${PATIENTS:-97 62 139 129 47 131 34}"
+OUTPUT_DIR="${OUTPUT_DIR:-${STUDY}/change_overlays}"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+
+python -m analysis.export_change_overlays --eval-root "${STUDY}/evaluations" --roi "${ROI}" \
+  --patients ${PATIENTS} --t "${T:-4.5}" --min-region-ml "${MIN_REGION_ML:-0.5}" \
+  --min-component-ml "${MIN_COMPONENT_ML:-0.05}" --workers "${SLURM_CPUS_PER_TASK:-8}" \
+  --output-dir "${OUTPUT_DIR}"

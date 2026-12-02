@@ -68,6 +68,13 @@ REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeli
 
 Then pooled region detection, with and without `EXCLUDE`, writes `region_detection{,_assessable}`.
 
+To see what a model changes on chosen cases (false alarms, missed errors), use `jobs/export_change_overlays.job` (`analysis/export_change_overlays.py`). It writes:
+- PNG overlays;
+- NIfTIs for 3D Slicer / ITK-SNAP;
+- a per-region table: trim or grow, depth, HU, share in true error, share also changed on the approved input, and overlap with the patient's other approved ROIs.
+
+The defaults are the Liver v1 false alarms; pass `ROI`, `STUDY`, `PATIENTS`, `T` and `MIN_REGION_ML` for others.
+
 ## Truth settings by anatomy profile (`analysis/make_roi_pipeline_configs.py`)
 
 | Profile | Truth / score depth | Region core | Positive patient | Min component | Score depth grid |
