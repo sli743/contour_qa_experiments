@@ -9,8 +9,12 @@ Truth (per ROI, from the raw autoseg vs approved labels at native resolution):
   3. Asymmetric limits (thorax A=5, B=3; pelvis A=B=3 via --A/--B):
        DSC  : LCL = x~ - A s, UCL = x~ + B s
        HD95 : LCL = x~ - B s, UCL = x~ + A s
-  4. Sentinels: DSC == 1.0 or HD95 == 0.0 (identical contours) are flagged separately.
-     Optional pragmatic caps (--cap ROI:dsc_min:0.5, ROI:hd95_max:150) tighten a limit.
+  4. Sentinels: DSC == 1.0 or HD == 0.0 (identical contours) are flagged separately.
+     Optional pragmatic caps (--cap ROI:dsc_min:0.5, ROI:hd_max:150) tighten a limit.
+  HD: --hd-metric hdmax_mm (default; maximum Hausdorff, which is what the clinical
+  workbook's "haus" values are: e.g. Lung_L 47 = 24 mm vs HD95 1.3 mm) or hd95_mm.
+  At native resolution HD95 is one voxel (~1.09 mm) for most Month-1 cases, so its
+  MAD is ~0.001 mm and about half of Month-3 cases would be flagged.
   5. Months 2 and 3 are checked against the fixed Month-1 limits.
   Labels: ood_poor = DSC < LCL or HD95 > UCL (the poorer-agreement side: what a QA
   model should find); ood_good = DSC > UCL or HD95 < LCL; ood_any = either, or a sentinel.
@@ -68,9 +72,10 @@ def on_grid(img: sitk.Image, arr: np.ndarray, ref: sitk.Image) -> np.ndarray:
                                                 sitk.sitkUInt8)) > 0
 
 
-def dsc_hd95(a: np.ndarray, b: np.ndarray, spacing_zyx) -> tuple[float, float]:
+def dsc_hd(a: np.ndarray, b: np.ndarray, spacing_zyx) -> tuple[float, float, float]:
+    """DSC, HD95 (pooled symmetric surface distances) and the maximum Hausdorff distance."""
     if not a.any() or not b.any():
-        return np.nan, np.nan
+        return np.nan, np.nan, np.nan
     dsc = 2.0 * (a & b).sum() / (a.sum() + b.sum())
     # crop to the union bounding box (+ margin) before the distance transforms
     idx = np.nonzero(a | b)
@@ -81,7 +86,7 @@ def dsc_hd95(a: np.ndarray, b: np.ndarray, spacing_zyx) -> tuple[float, float]:
     da = ndimage.distance_transform_edt(~sa, sampling=spacing_zyx)
     db = ndimage.distance_transform_edt(~sb, sampling=spacing_zyx)
     both = np.concatenate([db[sa], da[sb]])
-    return float(dsc), float(np.percentile(both, 95))
+    return float(dsc), float(np.percentile(both, 95)), float(both.max())
 
 
 def one_case(job) -> dict:
@@ -99,7 +104,7 @@ def one_case(job) -> dict:
         if not app.any() or not auto.any():
             row["status"] = "empty"
             return row
-        row["dsc"], row["hd95_mm"] = dsc_hd95(auto, app, tuple(reversed(a_img.GetSpacing())))
+        row["dsc"], row["hd95_mm"], row["hdmax_mm"] = dsc_hd(auto, app, tuple(reversed(a_img.GetSpacing())))
         row["status"] = "ok"
     except Exception as exc:  # report per case, keep going
         row["status"] = f"error: {exc}"
@@ -109,7 +114,7 @@ def one_case(job) -> dict:
 # ----------------------------------------------------------------------------- limits
 def limits(base: pd.DataFrame, A: float, B: float, floor_q: float, caps: list[str]) -> pd.DataFrame:
     rows = []
-    for (roi, metric), v in base.melt(id_vars="roi", value_vars=["dsc", "hd95_mm"], var_name="metric").dropna() \
+    for (roi, metric), v in base.melt(id_vars="roi", value_vars=["dsc", "hd_mm"], var_name="metric").dropna() \
             .groupby(["roi", "metric"])["value"]:
         med = float(np.median(v))
         mad = float(np.median(np.abs(v - med)))
@@ -122,9 +127,9 @@ def limits(base: pd.DataFrame, A: float, B: float, floor_q: float, caps: list[st
     dsc = lim["metric"] == "dsc"
     lim["lcl"] = np.where(dsc, lim["median"] - A * lim["s_eff"], lim["median"] - B * lim["s_eff"])
     lim["ucl"] = np.where(dsc, lim["median"] + B * lim["s_eff"], lim["median"] + A * lim["s_eff"])
-    for spec in caps:  # ROI:dsc_min:0.5 or ROI:hd95_max:150 -> tighter limit only
+    for spec in caps:  # ROI:dsc_min:0.5 or ROI:hd_max:150 -> tighter limit only
         roi, kind, val = spec.split(":")
-        m = (lim["roi"] == roi) & (lim["metric"] == ("dsc" if kind == "dsc_min" else "hd95_mm"))
+        m = (lim["roi"] == roi) & (lim["metric"] == ("dsc" if kind == "dsc_min" else "hd_mm"))
         if kind == "dsc_min":
             lim.loc[m, "lcl"] = np.maximum(lim.loc[m, "lcl"], float(val))
         else:
@@ -138,11 +143,11 @@ def flag(cases: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
     c = cases.merge(w, left_on="roi", right_index=True, how="left")
     c["dsc_low"] = c["dsc"] < c["lcl_dsc"]
     c["dsc_high"] = c["dsc"] > c["ucl_dsc"]
-    c["hd95_high"] = c["hd95_mm"] > c["ucl_hd95_mm"]
-    c["hd95_low"] = c["hd95_mm"] < c["lcl_hd95_mm"]
-    c["sentinel"] = (c["dsc"] >= 1.0) | (c["hd95_mm"] <= 0.0)
-    c["ood_poor"] = c["dsc_low"] | c["hd95_high"]
-    c["ood_good"] = (c["dsc_high"] | c["hd95_low"]) & ~c["ood_poor"]
+    c["hd_high"] = c["hd_mm"] > c["ucl_hd_mm"]
+    c["hd_low"] = c["hd_mm"] < c["lcl_hd_mm"]
+    c["sentinel"] = (c["dsc"] >= 1.0) | (c["hd_mm"] <= 0.0)
+    c["ood_poor"] = c["dsc_low"] | c["hd_high"]
+    c["ood_good"] = (c["dsc_high"] | c["hd_low"]) & ~c["ood_poor"]
     c["ood_any"] = c["ood_poor"] | c["ood_good"] | c["sentinel"]
     return c
 
@@ -247,7 +252,11 @@ def main() -> None:
     ap.add_argument("--A", type=float, default=5.0, help="poor side multiplier (thorax 5, pelvis 3)")
     ap.add_argument("--B", type=float, default=3.0, help="good side multiplier")
     ap.add_argument("--floor-quantile", type=float, default=25.0)
-    ap.add_argument("--cap", action="append", default=[], help="ROI:dsc_min:0.5 or ROI:hd95_max:150")
+    ap.add_argument("--cap", action="append", default=[], help="ROI:dsc_min:0.5 or ROI:hd_max:150")
+    ap.add_argument("--hd-metric", choices=["hdmax_mm", "hd95_mm"], default="hdmax_mm",
+                    help="distance metric of the limits: hdmax_mm = maximum Hausdorff (matches the clinical "
+                         "workbook's 'haus' values); hd95_mm = pooled HD95, which sits at one voxel for most "
+                         "Month-1 cases so its MAD collapses (~0.001 mm)")
     ap.add_argument("--study", action="append", default=[], help="ROI=<ct study dir>[:tag]; repeatable")
     ap.add_argument("--arms", nargs="+", default=["C1I1", "C0I0"], choices=list(ARM_FILES))
     ap.add_argument("--seeds", nargs="+", default=["91", "92", "93"])
@@ -265,15 +274,17 @@ def main() -> None:
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     split_cfg = yaml.safe_load(Path(args.split_yaml).read_text(encoding="utf-8"))
-    rois = args.floor_rois or list(split_cfg["reference_active_rois"])
+    rois = list(args.floor_rois or split_cfg["reference_active_rois"])
     study_rois = [s.split("=", 1)[0] for s in args.study]
     rois += [r for r in study_rois if r not in rois]
     _, cohort = build_temporal_split(Path(args.split_yaml))
 
     cache = out / "cases_metrics.csv"
-    if args.reuse_cases and cache.is_file():
-        cases = pd.read_csv(cache)
-    else:
+    cases = pd.read_csv(cache) if args.reuse_cases and cache.is_file() else None
+    if cases is not None and args.hd_metric not in cases:
+        print(f"{cache} has no {args.hd_metric}: recomputing", flush=True)
+        cases = None
+    if cases is None:
         root = Path(args.raw_data_root)
         jobs = [(pid, roi, month, root) for pid, month in sorted(cohort.items()) for roi in rois]
         print(f"{len(jobs)} patient-ROI pairs ({len(cohort)} patients x {len(rois)} ROIs)", flush=True)
@@ -286,8 +297,9 @@ def main() -> None:
         cases = pd.DataFrame(rows)
         cases.to_csv(cache, index=False)
 
+    cases["hd_mm"] = cases[args.hd_metric]
     ok = cases[cases["status"] == "ok"]
-    floor_set = args.floor_rois or list(split_cfg["reference_active_rois"])
+    floor_set = list(args.floor_rois or split_cfg["reference_active_rois"])
     base = ok[(ok["month"] == "month1") & ok["roi"].isin(floor_set)]
     lim = limits(base, args.A, args.B, args.floor_quantile, args.cap)
     lim.to_csv(out / "limits.csv", index=False)
@@ -320,7 +332,7 @@ def main() -> None:
 
     rate = flagged[flagged["status"] == "ok"].groupby(["roi", "month"]).agg(
         n=("patient_id", "size"), ood_poor=("ood_poor", "sum"), dsc_low=("dsc_low", "sum"),
-        hd95_high=("hd95_high", "sum"), ood_good=("ood_good", "sum"), sentinel=("sentinel", "sum"),
+        hd_high=("hd_high", "sum"), ood_good=("ood_good", "sum"), sentinel=("sentinel", "sum"),
         ood_any=("ood_any", "sum")).reset_index()
     rate.to_csv(out / "flag_rates.csv", index=False)
 
@@ -363,8 +375,8 @@ def main() -> None:
     lines = ["# NSR-QA against MAD-based OOD (Month-1 limits)", "",
              f"Limits: per ROI and metric from Month-1 cases; s = max(1.4826 MAD, P{args.floor_quantile:g} of "
              f"s_MAD over {len(floor_set)} ROIs); DSC [x~ - {args.A:g}s, x~ + {args.B:g}s], "
-             f"HD95 [x~ - {args.B:g}s, x~ + {args.A:g}s]. Caps: {', '.join(args.cap) or 'none'}.",
-             "ood_poor = DSC below LCL or HD95 above UCL (what QA should catch); ood_any adds the good side "
+             f"HD ({args.hd_metric}) [x~ - {args.B:g}s, x~ + {args.A:g}s]. Caps: {', '.join(args.cap) or 'none'}.",
+             "ood_poor = DSC below LCL or HD above UCL (what QA should catch); ood_any adds the good side "
              "and the sentinels (DSC = 1 or HD95 = 0).", "",
              "## Limits", "", md(lim, ["roi", "metric", "n_month1", "median", "s_mad", "s_eff", "floored", "lcl", "ucl"]), "",
              "## Flag counts", "", md(rate), ""]
