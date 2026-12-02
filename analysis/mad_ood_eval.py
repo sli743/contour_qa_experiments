@@ -20,7 +20,15 @@ Truth (per ROI, from the raw autoseg vs approved labels at native resolution):
   model should find); ood_good = DSC > UCL or HD95 < LCL; ood_any = either, or a sentinel.
   HD95 = 95th percentile of the pooled symmetric surface distances (both directions).
 
-Evaluation (Month3 = testing1, the only cases no model was trained on):
+Continuous evaluation (primary): severity = max(z_dsc, z_hd), the poor-side robust z in
+  units of s (z_dsc = (x~ - DSC)/s, z_hd = (HD - x~)/s; OOD <=> severity > A). Per study and
+  arm, Spearman rho between the seed-mean QA score and severity / z_dsc / z_hd, on all cases
+  and on severity >= 1, with a patient bootstrap CI and the paired C1I1 - C0I0 difference.
+  Scatter plots per study and pooled over ROIs (QA score as a within-ROI percentile rank).
+  With --clinical-csv the workbook's DSC / HD values are compared with the recomputed ones
+  (metric_check_*), and the clinically flagged cases are highlighted.
+
+Binary evaluation (secondary; Month3 = testing1, the only cases no model was trained on):
   For each study (ROI=path), arm and score column, per seed and for the seed-mean score:
   n, n_ood, AP, AUC (secondary), precision/recall/enrichment at k (--ks), and for
   C1I1 - C0I0 a paired patient bootstrap of the AP and precision@k difference.
@@ -43,7 +51,7 @@ import numpy as np
 import pandas as pd
 import SimpleITK as sitk
 import yaml
-from scipy import ndimage
+from scipy import ndimage, stats
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from analysis.characterize_lung_error_fields import build_temporal_split
@@ -237,6 +245,192 @@ def evaluate(roi: str, study: Path, ood: pd.DataFrame, args, rng) -> tuple[list,
     return per_seed, pooled, diffs
 
 
+# ----------------------------------------------------------------------------- continuous severity
+def add_severity(c: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
+    """Poor-side robust z per metric (units of s_eff) and severity = max of the two.
+
+    z_dsc = (x~ - DSC) / s, z_hd = (HD - x~) / s; severity > A <=> ood_poor (without caps)."""
+    w = lim.pivot(index="roi", columns="metric", values=["median", "s_eff"])
+    w.columns = [f"{a}_{b}" for a, b in w.columns]
+    c = c.merge(w, left_on="roi", right_index=True, how="left")
+    c["z_dsc"] = (c["median_dsc"] - c["dsc"]) / c["s_eff_dsc"]
+    c["z_hd"] = (c["hd_mm"] - c["median_hd_mm"]) / c["s_eff_hd_mm"]
+    c["severity"] = c[["z_dsc", "z_hd"]].max(axis=1, skipna=False)
+    return c
+
+
+def hd_check(cases: pd.DataFrame, cl: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Clinical workbook values vs the recomputed metrics on the same patient / ROI / month."""
+    m = cl.merge(cases[["patient_id", "roi", "month", "dsc", "hd95_mm", "hdmax_mm"]],
+                 on=["patient_id", "roi", "month"], how="inner")
+    rows, summ = [], []
+    for metric, cands in (("dice", ["dsc"]), ("haus", ["hdmax_mm", "hd95_mm"])):
+        d = m[m["metric"].astype(str).str.lower() == metric].dropna(subset=cands)
+        for cand in cands:
+            diff = d[cand] - d["value"]
+            tol = 0.005 if metric == "dice" else 1.5
+            rho = stats.spearmanr(d["value"], d[cand])[0] if len(d) > 2 else np.nan
+            summ.append({"clinical_metric": metric, "recomputed": cand, "n": len(d),
+                         "median_diff": float(diff.median()) if len(d) else np.nan,
+                         "median_abs_diff": float(diff.abs().median()) if len(d) else np.nan,
+                         "p90_abs_diff": float(diff.abs().quantile(0.9)) if len(d) else np.nan,
+                         f"share_within_tol": float((diff.abs() <= tol).mean()) if len(d) else np.nan,
+                         "tol": tol, "spearman": rho})
+            rows.append(d.assign(recomputed=cand, recomputed_value=d[cand], diff=diff)[
+                ["patient_id", "roi", "month", "metric", "value", "recomputed", "recomputed_value", "diff",
+                 "failed_limit"]])
+    return (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()), pd.DataFrame(summ)
+
+
+def spearman(x: np.ndarray, y: np.ndarray) -> float:
+    ok = np.isfinite(x) & np.isfinite(y)
+    if ok.sum() < 4 or np.ptp(x[ok]) == 0 or np.ptp(y[ok]) == 0:
+        return np.nan
+    return float(stats.spearmanr(x[ok], y[ok])[0])
+
+
+def boot_ci(x: np.ndarray, y: np.ndarray, rng, n: int, z: np.ndarray | None = None):
+    """Patient bootstrap of spearman(x, y), or of spearman(x, y) - spearman(z, y) if z is given."""
+    vals = []
+    for _ in range(n):
+        i = rng.integers(0, x.size, x.size)
+        v = spearman(x[i], y[i]) - (spearman(z[i], y[i]) if z is not None else 0.0)
+        if np.isfinite(v):
+            vals.append(v)
+    v = np.asarray(vals)
+    if not v.size:
+        return np.nan, np.nan, np.nan
+    return float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5)), float((v > 0).mean())
+
+
+TARGETS = ("severity", "z_dsc", "z_hd")
+
+
+def correlate(roi: str, study: Path, flagged: pd.DataFrame, args, rng):
+    """Spearman between each arm's QA score and the MAD severity, per seed and seed-mean."""
+    reg = yaml.safe_load(Path(REGISTRY).read_text(encoding="utf-8"))["rois"].get(roi, {})
+    t = PROFILE_SETTINGS.get(reg.get("profile"), PROFILE_SETTINGS["large_solid"])["TRUTH_T"]
+    primary = f"qa_change_deep{t:g}_ml"
+    lab = flagged[(flagged["roi"] == roi) & (flagged["month"] == "month3") & (flagged["status"] == "ok")] \
+        .set_index("patient_id")
+    rows, means = [], {}
+    for arm in args.arms:
+        for col in [primary] + list(args.extra_scores):
+            seeds = {}
+            for seed in args.seeds:
+                d = load_scores(study, arm, seed)
+                if d is not None and col in d:
+                    seeds[seed] = d[d["patient_id"].isin(lab.index)].set_index("patient_id")[col]
+            if not seeds:
+                continue
+            m = pd.concat(seeds.values(), axis=1).mean(axis=1)
+            means[(arm, col)] = m
+            for target in TARGETS:
+                y = lab.loc[m.index, target].to_numpy(float)
+                for subset in ("all", "severity>=1"):
+                    keep = np.ones(y.size, bool) if subset == "all" else \
+                        (lab.loc[m.index, "severity"].to_numpy(float) >= 1.0)
+                    x = m.to_numpy(float)[keep]
+                    yy = y[keep]
+                    per_seed = [spearman(s.reindex(m.index).to_numpy(float)[keep], yy) for s in seeds.values()]
+                    r = {"roi": roi, "arm": arm, "score": col, "primary": col == primary, "target": target,
+                         "subset": subset, "n": int(keep.sum()), "rho": spearman(x, yy),
+                         "rho_seed_mean": float(np.nanmean(per_seed)) if per_seed else np.nan,
+                         "rho_seed_sd": float(np.nanstd(per_seed)) if len(per_seed) > 1 else np.nan}
+                    if col == primary:
+                        r["ci_lo"], r["ci_hi"], _ = boot_ci(x, yy, rng, args.bootstrap)
+                    rows.append(r)
+    diffs = []
+    if ("C1I1", primary) in means and ("C0I0", primary) in means:
+        a, b = means[("C1I1", primary)], means[("C0I0", primary)]
+        idx = a.index.intersection(b.index)
+        for target in TARGETS:
+            for subset in ("all", "severity>=1"):
+                keep = np.ones(len(idx), bool) if subset == "all" else \
+                    (lab.loc[idx, "severity"].to_numpy(float) >= 1.0)
+                y = lab.loc[idx, target].to_numpy(float)[keep]
+                xa, xb = a.loc[idx].to_numpy(float)[keep], b.loc[idx].to_numpy(float)[keep]
+                lo, hi, p = boot_ci(xa, y, rng, args.bootstrap, z=xb)
+                diffs.append({"roi": roi, "score": primary, "target": target, "subset": subset, "n": int(keep.sum()),
+                              "rho_C1I1": spearman(xa, y), "rho_C0I0": spearman(xb, y),
+                              "diff": spearman(xa, y) - spearman(xb, y), "ci_lo": lo, "ci_hi": hi, "p_gt_0": p})
+    return rows, diffs, means, primary, lab
+
+
+def plot_study(path: Path, tag: str, roi: str, means: dict, primary: str, lab: pd.DataFrame, arms, A: float,
+               flag_col: str, corr: pd.DataFrame):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    arms = [a for a in arms if (a, primary) in means]
+    if not arms:
+        return
+    fig, axes = plt.subplots(1, len(arms), figsize=(6.2 * len(arms), 5.2), squeeze=False)
+    for ax, arm in zip(axes[0], arms):
+        s = means[(arm, primary)]
+        sev = lab.loc[s.index, "severity"].to_numpy(float)
+        y = s.to_numpy(float)
+        flagged = lab.loc[s.index, flag_col].to_numpy(bool)
+        ax.scatter(sev[~flagged], y[~flagged], s=22, c="#2a78d6", alpha=0.75, label="not flagged")
+        ax.scatter(sev[flagged], y[flagged], s=40, c="#eb6834", edgecolors="k", linewidths=0.5,
+                   label=f"{flag_col}")
+        for pid, xv, yv, f in zip(s.index, sev, y, flagged):
+            if f or xv > A:
+                ax.annotate(str(pid), (xv, yv), fontsize=7, xytext=(3, 3), textcoords="offset points")
+        ax.axvline(A, ls="--", c="gray", lw=1)
+        ax.set_xscale("symlog", linthresh=1.0)
+        ax.set_yscale("symlog", linthresh=0.1)
+        r = corr[(corr["arm"] == arm) & (corr["target"] == "severity") & corr["primary"]]
+        txt = ", ".join(f"{q.subset}: rho {q.rho:.2f} [{q.ci_lo:.2f}, {q.ci_hi:.2f}] n={q.n}" for q in r.itertuples())
+        ax.set_title(f"{arm}\n{txt}", fontsize=8)
+        ax.set_xlabel("MAD severity (poor side, units of s; dashed = OOD limit)")
+        ax.set_ylabel(f"{primary} (seed mean)")
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=7, loc="upper left")
+    fig.suptitle(f"{roi} | {tag} | Month 3", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def plot_pooled(path: Path, items: list, arms, A: float, flag_col: str):
+    """All ROIs: QA score as a within-ROI percentile rank vs MAD severity."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, len(arms), figsize=(6.2 * len(arms), 5.2), squeeze=False)
+    rows = []
+    for ax, arm in zip(axes[0], arms):
+        xs, ys = [], []
+        for roi, tag, means, primary, lab in items:
+            if (arm, primary) not in means:
+                continue
+            s = means[(arm, primary)]
+            sev = lab.loc[s.index, "severity"].to_numpy(float)
+            pr = stats.rankdata(s.to_numpy(float)) / len(s)
+            f = lab.loc[s.index, flag_col].to_numpy(bool)
+            ax.scatter(sev, pr, s=np.where(f, 34, 14), alpha=0.7, label=f"{roi} ({tag})",
+                       edgecolors=np.where(f, "k", "none"), linewidths=0.6)
+            xs.append(sev)
+            ys.append(pr)
+        if xs:
+            x, y = np.concatenate(xs), np.concatenate(ys)
+            rows.append({"arm": arm, "n": int(np.isfinite(x).sum()), "rho_pooled": spearman(y, x)})
+            ax.set_title(f"{arm}: pooled rho {rows[-1]['rho_pooled']:.2f} (black edge = {flag_col})", fontsize=9)
+        ax.axvline(A, ls="--", c="gray", lw=1)
+        ax.set_xscale("symlog", linthresh=1.0)
+        ax.set_xlabel("MAD severity (units of s)")
+        ax.set_ylabel("QA score, percentile rank within ROI")
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=6, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    return pd.DataFrame(rows)
+
+
 def md(df: pd.DataFrame, cols=None, digits=3) -> str:
     d = df if cols is None else df[[c for c in cols if c in df]]
     return d.round(digits).to_markdown(index=False) if len(d) else "_none_"
@@ -303,12 +497,15 @@ def main() -> None:
     base = ok[(ok["month"] == "month1") & ok["roi"].isin(floor_set)]
     lim = limits(base, args.A, args.B, args.floor_quantile, args.cap)
     lim.to_csv(out / "limits.csv", index=False)
-    flagged = flag(cases, lim)
-    agree = pd.DataFrame()
+    flagged = add_severity(flag(cases, lim), lim)
+    agree, hd_rows, hd_summ = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     if args.clinical_csv:
         cl = pd.read_csv(args.clinical_csv)
         cl["month"] = "month" + cl["month"].astype(str)
         cl["patient_id"] = cl["patient_id"].astype(int)
+        hd_rows, hd_summ = hd_check(cases, cl)
+        hd_rows.to_csv(out / "metric_check_rows.csv", index=False)
+        hd_summ.to_csv(out / "metric_check_summary.csv", index=False)
         g = cl.groupby(["patient_id", "roi", "month"]).agg(
             clinical_poor=("failed_limit", lambda s: bool((s.astype(str).str.upper() == "P").any())),
             clinical_any=("failed_limit", "size"),
@@ -338,11 +535,22 @@ def main() -> None:
 
     rng = np.random.default_rng(88)
     per_seed, pooled, diffs, cross = [], [], [], []
+    corr_rows, corr_diffs, plot_items = [], [], {}
+    flag_col = "clinical_poor" if args.clinical_csv else "ood_poor"
+    (out / "plots").mkdir(exist_ok=True)
     for spec in args.study:
         roi, path = spec.split("=", 1)
         study = Path(path)
-        ps, po, df = evaluate(roi, study, flagged, args, rng)
         tag = study.name
+        cr, cd, means, primary, lab = correlate(roi, study, flagged, args, rng)
+        for r in cr + cd:
+            r["study"] = tag
+        corr_rows += cr
+        corr_diffs += cd
+        plot_study(out / "plots" / f"{tag}_severity_vs_qa.png", tag, roi, means, primary, lab, args.arms, args.A,
+                   flag_col, pd.DataFrame(cr))
+        plot_items[roi] = (roi, tag, means, primary, lab)  # pooled plot: last study given per ROI
+        ps, po, df = evaluate(roi, study, flagged, args, rng)
         for r in ps + po + df:
             r["study"] = tag
         per_seed += ps
@@ -357,6 +565,11 @@ def main() -> None:
             for (o, p), g in m.groupby(["ood_poor", "positive"]):
                 cross.append({"study": tag, "roi": roi, "ood_poor": bool(o), "depth_positive": bool(p), "n": len(g),
                               "patients": " ".join(map(str, sorted(g["patient_id"])))})
+    corr_df, cdiff_df = pd.DataFrame(corr_rows), pd.DataFrame(corr_diffs)
+    corr_df.to_csv(out / "corr_severity_vs_qa.csv", index=False)
+    cdiff_df.to_csv(out / "corr_c1i1_minus_c0i0.csv", index=False)
+    pooled_corr = plot_pooled(out / "plots" / "pooled_severity_vs_qa_rank.png", list(plot_items.values()),
+                              args.arms, args.A, flag_col) if plot_items else pd.DataFrame()
     ps_df, po_df, df_df, cr_df = (pd.DataFrame(x) for x in (per_seed, pooled, diffs, cross))
     for name, d in (("eval_per_seed", ps_df), ("eval_seed_mean_score", po_df), ("eval_c1i1_minus_c0i0", df_df),
                     ("ood_vs_depth_truth", cr_df)):
@@ -380,6 +593,27 @@ def main() -> None:
              "and the sentinels (DSC = 1 or HD95 = 0).", "",
              "## Limits", "", md(lim, ["roi", "metric", "n_month1", "median", "s_mad", "s_eff", "floored", "lcl", "ucl"]), "",
              "## Flag counts", "", md(rate), ""]
+    if len(hd_summ):
+        lines += ["## Metric check against the clinical workbook", "",
+                  "Workbook values (flagged cases only) vs the recomputed metric for the same patient, ROI and "
+                  "month. The HD definition of the limits should be the one that matches 'haus'.", "",
+                  md(hd_summ), ""]
+    if len(corr_df):
+        prim = corr_df[corr_df["primary"]]
+        lines += ["## Correlation of the QA score with the MAD severity (Month 3, seed-mean score)", "",
+                  "severity = max(z_dsc, z_hd), poor side, in units of s (OOD at > A). Spearman rho; CI = patient "
+                  "bootstrap. subset severity>=1 drops the cases inside one s of the Month-1 median.", "",
+                  md(prim[prim["target"] == "severity"].sort_values(["study", "subset", "arm"]),
+                     ["study", "subset", "arm", "n", "rho", "ci_lo", "ci_hi", "rho_seed_mean", "rho_seed_sd"]), "",
+                  "### By metric (z_dsc, z_hd)", "",
+                  md(prim[prim["target"] != "severity"].sort_values(["study", "target", "subset", "arm"]),
+                     ["study", "target", "subset", "arm", "n", "rho", "ci_lo", "ci_hi"]), ""]
+    if len(cdiff_df):
+        lines += ["### C1I1 - C0I0 rho (paired patient bootstrap)", "", md(cdiff_df), ""]
+    if len(pooled_corr):
+        lines += ["### Pooled over ROIs (QA score as within-ROI percentile rank; last study per ROI)", "",
+                  md(pooled_corr), "", "Plots: `plots/<study>_severity_vs_qa.png`, "
+                  "`plots/pooled_severity_vs_qa_rank.png`.", ""]
     if len(agree):
         lines += ["## Recomputed ood_poor vs the clinical workbook (poor side, P)", "",
                   "Patients with a status-ok label only; the clinical list also covers patients without "
@@ -387,7 +621,7 @@ def main() -> None:
     if len(po_df):
         cols = ["study", "label", "arm", "score", "n", "n_ood", "base_rate", "ap", "auc"] + \
                [f"{m}@{k}" for k in args.ks for m in ("prec", "recall", "enrich")]
-        lines += ["## Ranking of Month-3 OOD cases (seed-mean score)", "",
+        lines += ["## Secondary: ranking of Month-3 OOD cases (binary labels, seed-mean score)", "",
                   "Primary score: deep-change volume at the ROI's truth depth. AUC is secondary.", "",
                   md(po_df.sort_values(["study", "label", "score", "arm"]), cols), ""]
     if len(spread):

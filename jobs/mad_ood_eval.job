@@ -15,11 +15,14 @@ set -euo pipefail
 #   REUSE=1 sbatch jobs/mad_ood_eval.job     (reuse the per-case DSC/HD95 table; re-score only)
 #   CLINICAL_CSV=${S}/ood_clinical_flags.csv  adds the clinical workbook's flags (de-identified:
 #     patient_id, site, roi, metric, value, month, domain, failed_limit) as label clinical_poor
-# Output: ${OUTPUT_DIR}/report.md, limits.csv, cases_flagged.csv, eval_*.csv
+# Output: ${OUTPUT_DIR}/report.md, limits.csv, cases_flagged.csv (with z_dsc, z_hd, severity),
+#   metric_check_*.csv, corr_*.csv, plots/*.png, eval_*.csv (secondary, binary)
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
 S="${SCRATCH:-/scratch/shaohan/contour_QA}"
-OUTPUT_DIR="${OUTPUT_DIR:-${S}/mad_ood_eval_v1}"
+OUTPUT_DIR="${OUTPUT_DIR:-${S}/mad_ood_eval_v2}"
+# de-identified clinical flags: used when present (metric check, clinical_poor label, plot highlight)
+if [[ -z "${CLINICAL_CSV:-}" && -s "${S}/ood_clinical_flags.csv" ]]; then CLINICAL_CSV="${S}/ood_clinical_flags.csv"; fi
 STUDIES="${STUDIES:-Lung_L=${S}/lung_l_ct_contour_nsrqa_v1 Lung_R=${S}/lung_r_ct_contour_nsrqa_v3method Heart=${S}/heart_ct_contour_nsrqa_v1 Heart=${S}/heart_ct_contour_nsrqa_v2 Esophagus=${S}/esophagus_ct_contour_nsrqa_v1 Esophagus=${S}/esophagus_ct_contour_nsrqa_v2 Liver=${S}/liver_ct_contour_nsrqa_v1}"
 
 cd "${PROJECT_ROOT}"
