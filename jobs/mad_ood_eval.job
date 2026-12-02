@@ -13,6 +13,8 @@ set -euo pipefail
 # thorax ROIs), Month-3 OOD flags, then ranking of the flagged cases by each study's score.
 #   sbatch jobs/mad_ood_eval.job
 #   REUSE=1 sbatch jobs/mad_ood_eval.job     (reuse the per-case DSC/HD95 table; re-score only)
+#   CLINICAL_CSV=${S}/ood_clinical_flags.csv  adds the clinical workbook's flags (de-identified:
+#     patient_id, site, roi, metric, value, month, domain, failed_limit) as label clinical_poor
 # Output: ${OUTPUT_DIR}/report.md, limits.csv, cases_flagged.csv, eval_*.csv
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
@@ -28,4 +30,5 @@ STUDY_ARGS=()
 for s in ${STUDIES}; do STUDY_ARGS+=(--study "${s}"); done
 
 python -m analysis.mad_ood_eval --output-dir "${OUTPUT_DIR}" "${STUDY_ARGS[@]}" \
-  --workers "${SLURM_CPUS_PER_TASK:-16}" ${REUSE:+--reuse-cases} ${EXTRA_ARGS:-}
+  --workers "${SLURM_CPUS_PER_TASK:-16}" ${REUSE:+--reuse-cases} \
+  ${CLINICAL_CSV:+--clinical-csv "${CLINICAL_CSV}"} ${EXTRA_ARGS:-}

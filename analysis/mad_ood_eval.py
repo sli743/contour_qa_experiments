@@ -255,6 +255,9 @@ def main() -> None:
     ap.add_argument("--extra-scores", nargs="*", default=["qa_1_minus_dice", "qa_hd95_mm"])
     ap.add_argument("--ks", type=int, nargs="+", default=[5, 10])
     ap.add_argument("--bootstrap", type=int, default=2000)
+    ap.add_argument("--clinical-csv", default=None,
+                    help="clinical OOD flags (patient_id, roi, metric, month, failed_limit P/G, domain); adds the "
+                         "labels clinical_poor (any P) and clinical_any, and a recomputed-vs-clinical agreement table")
     ap.add_argument("--reuse-cases", action="store_true", help="reuse <output-dir>/cases_metrics.csv")
     ap.add_argument("--workers", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "4")))
     args = ap.parse_args()
@@ -289,6 +292,30 @@ def main() -> None:
     lim = limits(base, args.A, args.B, args.floor_quantile, args.cap)
     lim.to_csv(out / "limits.csv", index=False)
     flagged = flag(cases, lim)
+    agree = pd.DataFrame()
+    if args.clinical_csv:
+        cl = pd.read_csv(args.clinical_csv)
+        cl["month"] = "month" + cl["month"].astype(str)
+        cl["patient_id"] = cl["patient_id"].astype(int)
+        g = cl.groupby(["patient_id", "roi", "month"]).agg(
+            clinical_poor=("failed_limit", lambda s: bool((s.astype(str).str.upper() == "P").any())),
+            clinical_any=("failed_limit", "size"),
+            clinical_domain=("domain", lambda s: " ".join(sorted(set(map(str, s)))))).reset_index()
+        g["clinical_any"] = g["clinical_any"] > 0
+        flagged = flagged.merge(g, on=["patient_id", "roi", "month"], how="left")
+        for c in ("clinical_poor", "clinical_any"):
+            flagged[c] = flagged[c].fillna(False).astype(bool)
+        if "clinical_poor" not in args.label:
+            args.label = list(args.label) + ["clinical_poor"]
+        okm = flagged[(flagged["status"] == "ok") & flagged["month"].isin(["month2", "month3"])
+                      & flagged["roi"].isin(cl["roi"].unique())]
+        agree = okm.groupby(["roi", "month"]).apply(lambda d: pd.Series({
+            "n": len(d), "recomputed_poor": int(d["ood_poor"].sum()), "clinical_poor": int(d["clinical_poor"].sum()),
+            "both": int((d["ood_poor"] & d["clinical_poor"]).sum()),
+            "only_recomputed": " ".join(map(str, sorted(d.loc[d["ood_poor"] & ~d["clinical_poor"], "patient_id"]))),
+            "only_clinical": " ".join(map(str, sorted(d.loc[~d["ood_poor"] & d["clinical_poor"], "patient_id"])))})
+        ).reset_index()
+        agree.to_csv(out / "recomputed_vs_clinical.csv", index=False)
     flagged.to_csv(out / "cases_flagged.csv", index=False)
 
     rate = flagged[flagged["status"] == "ok"].groupby(["roi", "month"]).agg(
@@ -341,6 +368,10 @@ def main() -> None:
              "and the sentinels (DSC = 1 or HD95 = 0).", "",
              "## Limits", "", md(lim, ["roi", "metric", "n_month1", "median", "s_mad", "s_eff", "floored", "lcl", "ucl"]), "",
              "## Flag counts", "", md(rate), ""]
+    if len(agree):
+        lines += ["## Recomputed ood_poor vs the clinical workbook (poor side, P)", "",
+                  "Patients with a status-ok label only; the clinical list also covers patients without "
+                  "preprocessed data.", "", md(agree), ""]
     if len(po_df):
         cols = ["study", "label", "arm", "score", "n", "n_ood", "base_rate", "ap", "auc"] + \
                [f"{m}@{k}" for k in args.ks for m in ("prec", "recall", "enrich")]
