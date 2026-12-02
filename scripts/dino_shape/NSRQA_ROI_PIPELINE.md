@@ -75,6 +75,11 @@ To see what a model changes on chosen cases (false alarms, missed errors), use `
 
 The defaults are the Liver v1 false alarms; pass `ROI`, `STUDY`, `PATIENTS`, `T` and `MIN_REGION_ML` for others.
 
+To score the trained studies against the clinical MAD-based OOD definition instead of the depth-matched truth, use `jobs/mad_ood_eval.job` (`analysis/mad_ood_eval.py`). It works in three steps:
+1. Month-1 limits per ROI for DSC and HD95: s = 1.4826·MAD, floored at the P25 across the thorax ROIs. DSC limits are [x̃−5s, x̃+3s] and HD95 limits [x̃−3s, x̃+5s].
+2. Month-3 OOD flags.
+3. Ranking of the flagged cases by each study's deep-change score: AP, precision/recall@k, and C1I1−C0I0 with a paired bootstrap.
+
 ## Truth settings by anatomy profile (`analysis/make_roi_pipeline_configs.py`)
 
 | Profile | Truth / score depth | Region core | Positive patient | Min component | Score depth grid |

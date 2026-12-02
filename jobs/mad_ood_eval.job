@@ -1,0 +1,31 @@
+#!/bin/bash
+#SBATCH --job-name=mad_ood
+#SBATCH -p hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=04:00:00
+
+set -euo pipefail
+
+# NSR-QA studies re-evaluated against the clinical MAD-based OOD definition (CPU).
+# Month-1 limits per ROI (DSC, HD95; thorax A=5, B=3; floor = P25 of s_MAD over the 16
+# thorax ROIs), Month-3 OOD flags, then ranking of the flagged cases by each study's score.
+#   sbatch jobs/mad_ood_eval.job
+#   REUSE=1 sbatch jobs/mad_ood_eval.job     (reuse the per-case DSC/HD95 table; re-score only)
+# Output: ${OUTPUT_DIR}/report.md, limits.csv, cases_flagged.csv, eval_*.csv
+
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+S="${SCRATCH:-/scratch/shaohan/contour_QA}"
+OUTPUT_DIR="${OUTPUT_DIR:-${S}/mad_ood_eval_v1}"
+STUDIES="${STUDIES:-Lung_L=${S}/lung_l_ct_contour_nsrqa_v1 Lung_R=${S}/lung_r_ct_contour_nsrqa_v3method Heart=${S}/heart_ct_contour_nsrqa_v1 Heart=${S}/heart_ct_contour_nsrqa_v2 Esophagus=${S}/esophagus_ct_contour_nsrqa_v1 Esophagus=${S}/esophagus_ct_contour_nsrqa_v2 Liver=${S}/liver_ct_contour_nsrqa_v1}"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+
+STUDY_ARGS=()
+for s in ${STUDIES}; do STUDY_ARGS+=(--study "${s}"); done
+
+python -m analysis.mad_ood_eval --output-dir "${OUTPUT_DIR}" "${STUDY_ARGS[@]}" \
+  --workers "${SLURM_CPUS_PER_TASK:-16}" ${REUSE:+--reuse-cases} ${EXTRA_ARGS:-}
