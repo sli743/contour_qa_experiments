@@ -57,6 +57,15 @@ VERSION=v2 STAGE=prep  ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeli
 VERSION=v2 STAGE=train ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 ```
 
+**Global-offset cap** (opt-in experiment, 2026-12-02):
+- **Why:** Liver's real error is below the 1-voxel offset floor (1−Dice p90 0.022), but its fit set the global offset to 1.6–6.6 mm, a 11–35% volume change.
+- **Effect seen:** the trained C1I1 then shrinks or inflates whole clean livers (97, 62, 129), which costs it the patient ranking.
+- **The setting:** `GLOBAL_OFFSET_MAX_MM` caps the fitted range (`parameter_limits.global_mm` upper). The floor of 1.575 mm stays. Pass it to both stages:
+```bash
+VERSION=v2 GLOBAL_OFFSET_MAX_MM=2.25 STAGE=prep  ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+VERSION=v2 GLOBAL_OFFSET_MAX_MM=2.25 STAGE=train ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

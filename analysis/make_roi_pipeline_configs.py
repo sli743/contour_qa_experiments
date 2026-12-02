@@ -53,6 +53,10 @@ def main() -> None:
     ap.add_argument("--temporal-study", default="/scratch/shaohan/contour_QA/all_roi_NSRQA_month_temporal_study")
     ap.add_argument("--registry", default=REGISTRY)
     ap.add_argument("--fit-suffix", default="v3method")
+    ap.add_argument("--global-offset-max-mm", type=float, default=None,
+                    help="opt-in cap on the fitted global boundary offset (parameter_limits.global_mm upper). "
+                         "For ROIs whose real error is below the 1-voxel offset floor (Liver: 1-Dice p90 0.022 "
+                         "vs 11-35%% volume change from the fitted 1.6-6.6 mm offset)")
     args = ap.parse_args()
 
     roi, roi_lc = args.roi, args.roi.lower()
@@ -98,6 +102,9 @@ def main() -> None:
     # the exact target size and check it relative to the target instead.
     fit.setdefault("dropout_component_calibration", {}).update(
         {"region_search": "priority_flood", "removed_fraction_relative_tolerance": 0.5})
+    if args.global_offset_max_mm is not None:
+        lo = float(fit["parameter_limits"]["global_mm"][0])
+        fit["parameter_limits"]["global_mm"] = [lo, float(args.global_offset_max_mm)]
     fit["output"] = {"directory": str(fit_dir),
                      "recommended_experiment_name": f"dino_shape_stochastic_region_dropout_{roi}_metric_fit_{args.fit_suffix}"}
     fit_path = fit_dir / "config.yaml"
