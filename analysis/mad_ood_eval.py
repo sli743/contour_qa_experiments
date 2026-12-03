@@ -473,6 +473,8 @@ def _box(ax, groups: list, labels: list, flags: list, log: bool):
     ax.set_xticklabels([f"{l}\nn={len(g)}" for l, g in zip(labels, groups)], fontsize=8)
     if log:
         ax.set_yscale("symlog", linthresh=0.1)
+        top = max((float(np.nanmax(g)) for g in groups if len(g)), default=1.0)
+        ax.set_ylim(0, top * 1.6 + 0.05)  # scores are >= 0; leave room above the largest point
     ax.grid(alpha=0.3, axis="y")
 
 
