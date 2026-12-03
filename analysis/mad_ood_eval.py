@@ -24,7 +24,8 @@ Continuous evaluation (primary): severity = max(z_dsc, z_hd), the poor-side robu
   units of s (z_dsc = (x~ - DSC)/s, z_hd = (HD - x~)/s; OOD <=> severity > A). Per study and
   arm, Spearman rho between the seed-mean QA score and severity / z_dsc / z_hd, on all cases
   and on severity >= 1, with a patient bootstrap CI and the paired C1I1 - C0I0 difference.
-  Scatter plots per study and pooled over ROIs (QA score as a within-ROI percentile rank).
+  Scatter plots per study and pooled over ROIs (QA score as a within-ROI percentile rank),
+  one row each for severity, z_dsc and z_hd.
   With --clinical-csv the workbook's DSC / HD values are compared with the recomputed ones
   (metric_check_*), and the clinically flagged cases are highlighted.
 
@@ -304,6 +305,9 @@ def boot_ci(x: np.ndarray, y: np.ndarray, rng, n: int, z: np.ndarray | None = No
 
 
 TARGETS = ("severity", "z_dsc", "z_hd")
+TARGET_LABEL = {"severity": "MAD severity = max(z_dsc, z_hd), poor side",
+                "z_dsc": "z_dsc = (median DSC - DSC) / s, Dice alone",
+                "z_hd": "z_hd = (HD - median HD) / s, Hausdorff alone"}
 
 
 def correlate(roi: str, study: Path, flagged: pd.DataFrame, args, rng):
@@ -366,28 +370,32 @@ def plot_study(path: Path, tag: str, roi: str, means: dict, primary: str, lab: p
     arms = [a for a in arms if (a, primary) in means]
     if not arms:
         return
-    fig, axes = plt.subplots(1, len(arms), figsize=(6.2 * len(arms), 5.2), squeeze=False)
-    for ax, arm in zip(axes[0], arms):
-        s = means[(arm, primary)]
-        sev = lab.loc[s.index, "severity"].to_numpy(float)
-        y = s.to_numpy(float)
-        flagged = lab.loc[s.index, flag_col].to_numpy(bool)
-        ax.scatter(sev[~flagged], y[~flagged], s=22, c="#2a78d6", alpha=0.75, label="not flagged")
-        ax.scatter(sev[flagged], y[flagged], s=40, c="#eb6834", edgecolors="k", linewidths=0.5,
-                   label=f"{flag_col}")
-        for pid, xv, yv, f in zip(s.index, sev, y, flagged):
-            if f or xv > A:
-                ax.annotate(str(pid), (xv, yv), fontsize=7, xytext=(3, 3), textcoords="offset points")
-        ax.axvline(A, ls="--", c="gray", lw=1)
-        ax.set_xscale("symlog", linthresh=1.0)
-        ax.set_yscale("symlog", linthresh=0.1)
-        r = corr[(corr["arm"] == arm) & (corr["target"] == "severity") & corr["primary"]]
-        txt = ", ".join(f"{q.subset}: rho {q.rho:.2f} [{q.ci_lo:.2f}, {q.ci_hi:.2f}] n={q.n}" for q in r.itertuples())
-        ax.set_title(f"{arm}\n{txt}", fontsize=8)
-        ax.set_xlabel("MAD severity (poor side, units of s; dashed = OOD limit)")
-        ax.set_ylabel(f"{primary} (seed mean)")
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=7, loc="upper left")
+    # rows: combined severity, then each metric alone; the poor-side limit is A for all three
+    fig, axes = plt.subplots(len(TARGETS), len(arms), figsize=(6.2 * len(arms), 5.2 * len(TARGETS)),
+                             squeeze=False)
+    for row, target in zip(axes, TARGETS):
+        for ax, arm in zip(row, arms):
+            s = means[(arm, primary)]
+            sev = lab.loc[s.index, target].to_numpy(float)
+            y = s.to_numpy(float)
+            flagged = lab.loc[s.index, flag_col].to_numpy(bool)
+            ax.scatter(sev[~flagged], y[~flagged], s=22, c="#2a78d6", alpha=0.75, label="not flagged")
+            ax.scatter(sev[flagged], y[flagged], s=40, c="#eb6834", edgecolors="k", linewidths=0.5,
+                       label=f"{flag_col}")
+            for pid, xv, yv, f in zip(s.index, sev, y, flagged):
+                if f or xv > A:
+                    ax.annotate(str(pid), (xv, yv), fontsize=7, xytext=(3, 3), textcoords="offset points")
+            ax.axvline(A, ls="--", c="gray", lw=1)
+            ax.set_xscale("symlog", linthresh=1.0)
+            ax.set_yscale("symlog", linthresh=0.1)
+            r = corr[(corr["arm"] == arm) & (corr["target"] == target) & corr["primary"]]
+            txt = ", ".join(f"{q.subset}: rho {q.rho:.2f} [{q.ci_lo:.2f}, {q.ci_hi:.2f}] n={q.n}"
+                            for q in r.itertuples())
+            ax.set_title(f"{arm} vs {target}\n{txt}", fontsize=8)
+            ax.set_xlabel(f"{TARGET_LABEL[target]} (units of s; dashed = OOD limit)")
+            ax.set_ylabel(f"{primary} (seed mean)")
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7, loc="upper left")
     fig.suptitle(f"{roi} | {tag} | Month 3", fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
@@ -400,31 +408,35 @@ def plot_pooled(path: Path, items: list, arms, A: float, flag_col: str):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(1, len(arms), figsize=(6.2 * len(arms), 5.2), squeeze=False)
+    fig, axes = plt.subplots(len(TARGETS), len(arms), figsize=(6.2 * len(arms), 5.2 * len(TARGETS)),
+                             squeeze=False)
     rows = []
-    for ax, arm in zip(axes[0], arms):
-        xs, ys = [], []
-        for roi, tag, means, primary, lab in items:
-            if (arm, primary) not in means:
-                continue
-            s = means[(arm, primary)]
-            sev = lab.loc[s.index, "severity"].to_numpy(float)
-            pr = stats.rankdata(s.to_numpy(float)) / len(s)
-            f = lab.loc[s.index, flag_col].to_numpy(bool)
-            ax.scatter(sev, pr, s=np.where(f, 34, 14), alpha=0.7, label=f"{roi} ({tag})",
-                       edgecolors=np.where(f, "k", "none"), linewidths=0.6)
-            xs.append(sev)
-            ys.append(pr)
-        if xs:
-            x, y = np.concatenate(xs), np.concatenate(ys)
-            rows.append({"arm": arm, "n": int(np.isfinite(x).sum()), "rho_pooled": spearman(y, x)})
-            ax.set_title(f"{arm}: pooled rho {rows[-1]['rho_pooled']:.2f} (black edge = {flag_col})", fontsize=9)
-        ax.axvline(A, ls="--", c="gray", lw=1)
-        ax.set_xscale("symlog", linthresh=1.0)
-        ax.set_xlabel("MAD severity (units of s)")
-        ax.set_ylabel("QA score, percentile rank within ROI")
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=6, loc="lower right")
+    for axrow, target in zip(axes, TARGETS):
+        for ax, arm in zip(axrow, arms):
+            xs, ys = [], []
+            for roi, tag, means, primary, lab in items:
+                if (arm, primary) not in means:
+                    continue
+                s = means[(arm, primary)]
+                sev = lab.loc[s.index, target].to_numpy(float)
+                pr = stats.rankdata(s.to_numpy(float)) / len(s)
+                f = lab.loc[s.index, flag_col].to_numpy(bool)
+                ax.scatter(sev, pr, s=np.where(f, 34, 14), alpha=0.7, label=f"{roi} ({tag})",
+                           edgecolors=np.where(f, "k", "none"), linewidths=0.6)
+                xs.append(sev)
+                ys.append(pr)
+            if xs:
+                x, y = np.concatenate(xs), np.concatenate(ys)
+                rows.append({"target": target, "arm": arm, "n": int(np.isfinite(x).sum()),
+                             "rho_pooled": spearman(y, x)})
+                ax.set_title(f"{arm} vs {target}: pooled rho {rows[-1]['rho_pooled']:.2f} "
+                             f"(black edge = {flag_col})", fontsize=9)
+            ax.axvline(A, ls="--", c="gray", lw=1)
+            ax.set_xscale("symlog", linthresh=1.0)
+            ax.set_xlabel(f"{TARGET_LABEL[target]} (units of s)")
+            ax.set_ylabel("QA score, percentile rank within ROI")
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=6, loc="lower right")
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)
