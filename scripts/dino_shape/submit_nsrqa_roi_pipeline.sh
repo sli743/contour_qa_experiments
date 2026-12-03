@@ -25,7 +25,9 @@ set -euo pipefail
 #
 # Options: SEEDS ("91 92 93"), WITH_CT_ONLY (0), EXCLUDE (patient ids, after inspection),
 # ARRAY_LIMIT, DESIGN=full for the whole 2x2 instead of the core pair, VERSION (v1),
-# GLOBAL_OFFSET_MAX_MM (opt-in cap on the fitted global offset; pass it to prep and train alike).
+# GLOBAL_OFFSET_MAX_MM (opt-in hand cap on the fitted global offset), GLOBAL_OFFSET_RULE=1 (opt-in
+# data-driven cap from training data: offset no larger than the real P95 changed fraction);
+# pass either to prep and train alike.
 #   VERSION=v2 STAGE=prep ROI=Heart ...  -> *_v3method_v2 fit, *_family_validated_v2, *_ct_contour_nsrqa_v2
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
@@ -50,7 +52,7 @@ export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 jobid() { printf '%s' "$1" | cut -d';' -f1; }
 
 # GROUP PROFILE START_CONFIG EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
-CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"})"
+CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule})"
 eval "${CFG_VARS}"
 echo "${ROI}: group ${GROUP}, profile ${PROFILE}; truth depth ${TRUTH_T} mm, region core >= ${MIN_REGION_ML} mL, positive >= ${POSITIVE_ML} mL; score depths ${DEPTHS}"
 
@@ -63,7 +65,7 @@ if [[ "${STAGE}" == "prep" ]]; then
     mv "${FIT_DIR}" "${FIT_DIR}_${STAMP}"
     mv "${V3_STUDY}" "${V3_STUDY}_${STAMP}"
     echo "Moved the previous fit and contour study to *_${STAMP}"
-    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"})"
+    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule})"
     eval "${CFG_VARS}"
   fi
   mkdir -p "${AUDIT_DIR}" "${V3_STUDY}/logs"

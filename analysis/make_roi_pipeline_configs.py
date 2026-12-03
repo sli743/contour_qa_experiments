@@ -57,6 +57,10 @@ def main() -> None:
                     help="opt-in cap on the fitted global boundary offset (parameter_limits.global_mm upper). "
                          "For ROIs whose real error is below the 1-voxel offset floor (Liver: 1-Dice p90 0.022 "
                          "vs 11-35%% volume change from the fitted 1.6-6.6 mm offset)")
+    ap.add_argument("--global-offset-cap-rule", action="store_true",
+                    help="data-driven cap on the global offset, from training data only: the largest magnitude "
+                         "whose median realized changed fraction on the training masks stays within the real "
+                         "P95 changed_fraction_gt; pinned at the 1-voxel floor if even that is too large")
     args = ap.parse_args()
 
     roi, roi_lc = args.roi, args.roi.lower()
@@ -105,6 +109,9 @@ def main() -> None:
     if args.global_offset_max_mm is not None:
         lo = float(fit["parameter_limits"]["global_mm"][0])
         fit["parameter_limits"]["global_mm"] = [lo, float(args.global_offset_max_mm)]
+    if args.global_offset_cap_rule:
+        fit["global_offset_cap"] = {"enabled": True, "metric": "changed_fraction_gt", "quantile": 0.95,
+                                    "case_statistic": "median", "step_mm": 0.075}
     fit["output"] = {"directory": str(fit_dir),
                      "recommended_experiment_name": f"dino_shape_stochastic_region_dropout_{roi}_metric_fit_{args.fit_suffix}"}
     fit_path = fit_dir / "config.yaml"

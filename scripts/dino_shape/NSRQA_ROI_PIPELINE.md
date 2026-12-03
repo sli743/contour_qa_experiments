@@ -66,6 +66,17 @@ VERSION=v2 GLOBAL_OFFSET_MAX_MM=2.25 STAGE=prep  ROI=Liver bash scripts/dino_sha
 VERSION=v2 GLOBAL_OFFSET_MAX_MM=2.25 STAGE=train ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 ```
 
+**Data-driven global-offset cap** (opt-in, 2026-12-03). This is the Liver cap turned into a rule that every ROI gets, using training data only:
+- **The rule:** before the search, apply the offset to every training mask over a grid of magnitudes, from the 1-voxel floor up to the configured upper bound in 0.075 mm steps. Record each mask's changed fraction, the larger of inward and outward. The cap is the largest magnitude whose median changed fraction stays within the real training P95 of `changed_fraction_gt`.
+- **If even the floor is too large:** the offset is pinned at the floor, as Lung_L's own fit chose.
+- **Outputs:** `global_offset_cap.json` and `global_offset_cap_cases.csv` in the fit directory, plus the cap in `effective_parameter_limits.json`.
+- **Real training P95 changed fraction:** Liver 0.057, Lung_L 0.081, Heart 0.176, Esophagus 0.496.
+- **Scope:** configs without `global_offset_cap` are unchanged.
+```bash
+VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=prep  ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=train ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

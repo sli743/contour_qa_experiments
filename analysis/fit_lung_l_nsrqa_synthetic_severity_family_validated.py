@@ -613,6 +613,65 @@ def effective_parameter_limits(
     return out
 
 
+def data_driven_global_offset_cap(
+    limits: Mapping,
+    real_df: pd.DataFrame,
+    label_paths: Mapping[int, str],
+    cap_cfg: Mapping,
+) -> Tuple[Dict, pd.DataFrame, Dict]:
+    """Cap the global-offset upper bound so a whole-surface offset is no larger than
+    the ROI's real error, measured on the training masks (no test data involved).
+
+    For each training mask the realized changed fraction (|offset XOR mask| / |mask|,
+    the larger of inward / outward) is computed on a magnitude grid from the current
+    lower bound (the 1-voxel floor) to the configured upper bound. The cap is the
+    largest magnitude whose case statistic (median by default) stays within the real
+    quantile of the same metric. If even the floor exceeds it, the offset is pinned at
+    the floor (as the Lung_L fit chose on its own).
+    """
+    from training.corruptions.deformation_noise import signed_distance
+
+    metric = str(cap_cfg.get("metric", "changed_fraction_gt"))
+    q = float(cap_cfg.get("quantile", 0.95))
+    stat = str(cap_cfg.get("case_statistic", "median"))
+    step = float(cap_cfg.get("step_mm", 0.075))
+    real = pd.to_numeric(real_df[metric], errors="coerce").dropna().to_numpy(float)
+    allowed = float(np.quantile(real, q))
+    lo, hi = (float(v) for v in limits["global_mm"])
+    grid = np.round(np.arange(lo, hi + 1e-9, step), 6)
+    rows = []
+    for pid, path in sorted(label_paths.items()):
+        ref, arr = image_array(path)
+        mask = np.asarray(arr) > 0
+        n = int(mask.sum())
+        if not n:
+            continue
+        spacing = tuple(float(v) for v in ref.GetSpacing()[::-1])
+        sdf = signed_distance(mask, spacing)
+        for m in grid:
+            out_frac = float((((sdf + m) > 0) ^ mask).sum()) / n
+            in_frac = float((((sdf - m) > 0) ^ mask).sum()) / n
+            rows.append({"patient_id": int(pid), "magnitude_mm": float(m),
+                         "changed_fraction_outward": out_frac, "changed_fraction_inward": in_frac,
+                         "changed_fraction": max(out_frac, in_frac)})
+    per_case = pd.DataFrame(rows)
+    agg = per_case.groupby("magnitude_mm")["changed_fraction"].agg(stat)
+    ok = agg[agg <= allowed]
+    pinned = ok.empty
+    cap = lo if pinned else float(ok.index.max())
+    out = copy.deepcopy(dict(limits))
+    out["global_mm"] = [lo, max(cap, lo + 1e-3)]
+    summary = {
+        "metric": metric, "quantile": q, "case_statistic": stat, "step_mm": step,
+        "real_allowed_value": allowed, "n_real_cases": int(real.size), "n_training_masks": int(per_case["patient_id"].nunique()),
+        "configured_global_mm": [lo, hi], "capped_global_mm": out["global_mm"],
+        "pinned_at_floor": bool(pinned),
+        "changed_fraction_at_floor": float(agg.iloc[0]),
+        "changed_fraction_at_cap": float(agg.loc[cap]) if cap in agg.index else float(agg.iloc[0]),
+    }
+    return out, per_case, summary
+
+
 def simulate_candidate(
     candidate_id: str,
     multipliers: Mapping[str, float],
@@ -1125,11 +1184,25 @@ def main() -> None:
     parameter_limits = effective_parameter_limits(
         cfg["parameter_limits"], first_spacing_zyx, validity_cfg
     )
+    # Optional data-driven cap on the global offset (training masks + real training
+    # errors only): no whole-surface offset larger than the ROI's real error.
+    cap_cfg = cfg.get("global_offset_cap") or {}
+    cap_summary = None
+    if bool(cap_cfg.get("enabled", False)):
+        parameter_limits, cap_cases, cap_summary = data_driven_global_offset_cap(
+            parameter_limits, real_df, label_paths, cap_cfg)
+        cap_cases.to_csv(outdir / "global_offset_cap_cases.csv", index=False)
+        (outdir / "global_offset_cap.json").write_text(json.dumps(cap_summary, indent=2))
+        print(f"Global-offset cap: {cap_summary['capped_global_mm']} mm "
+              f"({cap_summary['case_statistic']} changed fraction {cap_summary['changed_fraction_at_cap']:.4f} "
+              f"vs real P{100 * cap_summary['quantile']:g} {cap_summary['real_allowed_value']:.4f}"
+              f"{'; pinned at the 1-voxel floor' if cap_summary['pinned_at_floor'] else ''})")
     (outdir / "effective_parameter_limits.json").write_text(json.dumps({
         "spacing_zyx_mm": list(first_spacing_zyx),
         "configured": cfg["parameter_limits"],
         "effective": parameter_limits,
         "global_offset_min_voxel_factor": float(validity_cfg.get("global_offset_min_voxel_factor", 1.05)),
+        "global_offset_cap": cap_summary,
     }, indent=2))
 
     fit_tasks = make_common_tasks(
