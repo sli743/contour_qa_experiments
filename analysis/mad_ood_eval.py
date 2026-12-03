@@ -443,6 +443,110 @@ def plot_pooled(path: Path, items: list, arms, A: float, flag_col: str):
     return pd.DataFrame(rows)
 
 
+def severity_bins(A: float):
+    """Bin edges / labels for the box plots: inside 1 s, 1-3 s, 3 s to the OOD limit, beyond it."""
+    edges = [-np.inf, 1.0, 3.0, A, np.inf]
+    labels = ["<1", "1-3", f"3-{A:g}", f">{A:g} (OOD)"]
+    return edges, labels
+
+
+def _bin(values: np.ndarray, A: float) -> np.ndarray:
+    edges, labels = severity_bins(A)
+    idx = np.digitize(values, edges[1:-1], right=False)
+    out = np.array([labels[i] for i in idx], dtype=object)
+    out[~np.isfinite(values)] = None
+    return out
+
+
+def _box(ax, groups: list, labels: list, flags: list, log: bool):
+    rng = np.random.default_rng(0)
+    data = [g if len(g) else np.array([np.nan]) for g in groups]
+    ax.boxplot(data, widths=0.55, showfliers=False, medianprops={"color": "k"},
+               boxprops={"color": "#555"}, whiskerprops={"color": "#555"}, capprops={"color": "#555"})
+    for i, (g, f) in enumerate(zip(groups, flags), start=1):
+        if not len(g):
+            continue
+        x = i + rng.uniform(-0.18, 0.18, len(g))
+        ax.scatter(x[~f], g[~f], s=14, c="#2a78d6", alpha=0.7, zorder=3)
+        ax.scatter(x[f], g[f], s=30, c="#eb6834", edgecolors="k", linewidths=0.5, zorder=4)
+    ax.set_xticks(range(1, len(labels) + 1))
+    ax.set_xticklabels([f"{l}\nn={len(g)}" for l, g in zip(labels, groups)], fontsize=8)
+    if log:
+        ax.set_yscale("symlog", linthresh=0.1)
+    ax.grid(alpha=0.3, axis="y")
+
+
+def plot_study_box(path: Path, tag: str, roi: str, means: dict, primary: str, lab: pd.DataFrame, arms,
+                   A: float, flag_col: str) -> list:
+    """QA score by MAD severity bin (box + points; orange = flag_col). Returns per-bin summary rows."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    arms = [a for a in arms if (a, primary) in means]
+    if not arms:
+        return []
+    _, labels = severity_bins(A)
+    rows = []
+    fig, axes = plt.subplots(len(TARGETS), len(arms), figsize=(5.2 * len(arms), 4.4 * len(TARGETS)),
+                             squeeze=False)
+    for axrow, target in zip(axes, TARGETS):
+        for ax, arm in zip(axrow, arms):
+            s = means[(arm, primary)]
+            b = _bin(lab.loc[s.index, target].to_numpy(float), A)
+            y = s.to_numpy(float)
+            f = lab.loc[s.index, flag_col].to_numpy(bool)
+            groups = [y[b == l] for l in labels]
+            _box(ax, groups, labels, [f[b == l] for l in labels], log=True)
+            ax.set_title(f"{arm}: {primary} by {target} bin", fontsize=9)
+            ax.set_xlabel(f"{TARGET_LABEL[target]} (units of s)", fontsize=8)
+            ax.set_ylabel(f"{primary} (seed mean)", fontsize=8)
+            for l, g in zip(labels, groups):
+                rows.append({"study": tag, "roi": roi, "arm": arm, "target": target, "bin": l, "n": len(g),
+                             "median": float(np.median(g)) if len(g) else np.nan,
+                             "q1": float(np.percentile(g, 25)) if len(g) else np.nan,
+                             "q3": float(np.percentile(g, 75)) if len(g) else np.nan})
+    fig.suptitle(f"{roi} | {tag} | Month 3 | orange = {flag_col}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    return rows
+
+
+def plot_pooled_box(path: Path, items: list, arms, A: float, flag_col: str):
+    """All ROIs: within-ROI percentile rank of the QA score by MAD severity bin."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    _, labels = severity_bins(A)
+    fig, axes = plt.subplots(len(TARGETS), len(arms), figsize=(5.2 * len(arms), 4.4 * len(TARGETS)),
+                             squeeze=False)
+    for axrow, target in zip(axes, TARGETS):
+        for ax, arm in zip(axrow, arms):
+            ys, bs, fs = [], [], []
+            for roi, tag, means, primary, lab in items:
+                if (arm, primary) not in means:
+                    continue
+                s = means[(arm, primary)]
+                ys.append(stats.rankdata(s.to_numpy(float)) / len(s))
+                bs.append(_bin(lab.loc[s.index, target].to_numpy(float), A))
+                fs.append(lab.loc[s.index, flag_col].to_numpy(bool))
+            if not ys:
+                continue
+            y, b, f = np.concatenate(ys), np.concatenate(bs), np.concatenate(fs)
+            _box(ax, [y[b == l] for l in labels], labels, [f[b == l] for l in labels], log=False)
+            ax.axhline(0.5, ls=":", c="gray", lw=1)
+            ax.set_ylim(0, 1.02)
+            ax.set_title(f"{arm}: pooled, by {target} bin", fontsize=9)
+            ax.set_xlabel(f"{TARGET_LABEL[target]} (units of s)", fontsize=8)
+            ax.set_ylabel("QA score, percentile rank within ROI", fontsize=8)
+    fig.suptitle(f"All ROIs (last study per ROI) | Month 3 | orange = {flag_col}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def md(df: pd.DataFrame, cols=None, digits=3) -> str:
     d = df if cols is None else df[[c for c in cols if c in df]]
     return d.round(digits).to_markdown(index=False) if len(d) else "_none_"
@@ -547,7 +651,7 @@ def main() -> None:
 
     rng = np.random.default_rng(88)
     per_seed, pooled, diffs, cross = [], [], [], []
-    corr_rows, corr_diffs, plot_items = [], [], {}
+    corr_rows, corr_diffs, plot_items, box_rows = [], [], {}, []
     flag_col = "clinical_poor" if args.clinical_csv else "ood_poor"
     (out / "plots").mkdir(exist_ok=True)
     for spec in args.study:
@@ -561,6 +665,8 @@ def main() -> None:
         corr_diffs += cd
         plot_study(out / "plots" / f"{tag}_severity_vs_qa.png", tag, roi, means, primary, lab, args.arms, args.A,
                    flag_col, pd.DataFrame(cr))
+        box_rows += plot_study_box(out / "plots" / f"{tag}_severity_bins_box.png", tag, roi, means, primary, lab,
+                                   args.arms, args.A, flag_col)
         plot_items[roi] = (roi, tag, means, primary, lab)  # pooled plot: last study given per ROI
         ps, po, df = evaluate(roi, study, flagged, args, rng)
         for r in ps + po + df:
@@ -582,6 +688,10 @@ def main() -> None:
     cdiff_df.to_csv(out / "corr_c1i1_minus_c0i0.csv", index=False)
     pooled_corr = plot_pooled(out / "plots" / "pooled_severity_vs_qa_rank.png", list(plot_items.values()),
                               args.arms, args.A, flag_col) if plot_items else pd.DataFrame()
+    if plot_items:
+        plot_pooled_box(out / "plots" / "pooled_severity_bins_box.png", list(plot_items.values()), args.arms,
+                        args.A, flag_col)
+    pd.DataFrame(box_rows).to_csv(out / "severity_bins_summary.csv", index=False)
     ps_df, po_df, df_df, cr_df = (pd.DataFrame(x) for x in (per_seed, pooled, diffs, cross))
     for name, d in (("eval_per_seed", ps_df), ("eval_seed_mean_score", po_df), ("eval_c1i1_minus_c0i0", df_df),
                     ("ood_vs_depth_truth", cr_df)):
@@ -625,7 +735,9 @@ def main() -> None:
     if len(pooled_corr):
         lines += ["### Pooled over ROIs (QA score as within-ROI percentile rank; last study per ROI)", "",
                   md(pooled_corr), "", "Plots: `plots/<study>_severity_vs_qa.png`, "
-                  "`plots/pooled_severity_vs_qa_rank.png`.", ""]
+                  "`plots/pooled_severity_vs_qa_rank.png`; box plots by severity bin (<1, 1-3, 3-A, >A s): "
+                  "`plots/<study>_severity_bins_box.png`, `plots/pooled_severity_bins_box.png`, medians and "
+                  "quartiles in `severity_bins_summary.csv`.", ""]
     if len(agree):
         lines += ["## Recomputed ood_poor vs the clinical workbook (poor side, P)", "",
                   "Patients with a status-ok label only; the clinical list also covers patients without "
