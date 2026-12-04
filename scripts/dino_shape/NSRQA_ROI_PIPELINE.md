@@ -51,6 +51,14 @@ STAGE=train ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
   - `removed_fraction_relative_tolerance: 0.5`.
 - **Scope:** configs without these keys are unchanged. Lung_L, Lung_R, Heart and Esophagus were fitted and trained without the fix.
 
+**Dropout islands fix** (2026-12-04), the third addition (first found in Lung_R v4b, `LUNG_R_NSRQA_SEVERITY_CALIBRATION.md`):
+- **The bug:** some approved masks carry stray islands (Lung_R patient 120: a 530,500-voxel lung plus a 16-voxel island). The remaining-component limit was an absolute 1, so any removal from such a mask was rejected. A seed on an island removed about 1 voxel and failed the depth check.
+- **How often:** after 24 rejections the draw reverts to clean. That happened on every dropout draw for those patients: 17% of Lung_L and 21% of Lung_R dropouts, in v1 and v3 alike. The no-op audit fails as a result.
+- **The fix:** `dropout_component_calibration` sets:
+  - `seed_on_largest_component: true`;
+  - `max_extra_remaining_components: 0`, meaning no pieces beyond the mask's own count.
+- **Scope:** identical to before on single-piece masks. Configs without the keys are unchanged. Generated configs include it from 2026-12-04 on; earlier fits (every ROI up to v3) were made without it.
+
 To redo an ROI that is already trained (for example with the dropout fix), run a new version next to v1. The fit goes to `*_fit_v3method_v2`, and the studies to `*_family_validated_v2` and `*_ct_contour_nsrqa_v2`:
 ```bash
 VERSION=v2 STAGE=prep  ROI=Heart bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

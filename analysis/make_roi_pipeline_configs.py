@@ -104,8 +104,13 @@ def main() -> None:
     # Dropout fix: the threshold search could return the 1-voxel seed, which the absolute
     # 0.08 fraction window accepted (87% of Liver draws, 54% Heart). Grow the region to
     # the exact target size and check it relative to the target instead.
+    # Islands fix (Lung_R v4b): approved masks with stray islands rejected every dropout draw
+    # (17-21% of lung dropouts reverted to clean). The component limit was an absolute 1, and a
+    # seed on an island removed ~1 voxel. Seed on the largest piece and allow no pieces beyond
+    # the mask's own count. Identical to before on single-piece masks.
     fit.setdefault("dropout_component_calibration", {}).update(
-        {"region_search": "priority_flood", "removed_fraction_relative_tolerance": 0.5})
+        {"region_search": "priority_flood", "removed_fraction_relative_tolerance": 0.5,
+         "seed_on_largest_component": True, "max_extra_remaining_components": 0})
     if args.global_offset_max_mm is not None:
         lo = float(fit["parameter_limits"]["global_mm"][0])
         fit["parameter_limits"]["global_mm"] = [lo, float(args.global_offset_max_mm)]
