@@ -85,6 +85,21 @@ VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=prep  ROI=Liver bash scripts/dino_shape/su
 VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=train ROI=Liver bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 ```
 
+**Contour token masking** (experiment, 2026-12-08; `scripts/dino_shape/submit_ct_contour_token_mask.sh`):
+- **Why:** C1I1 can reproduce its input and lean little on the CT. The early-fusion mask stem learned to copy the input outright, and extra lung that looks plausible on CT is never trimmed.
+- **What it does:** during training only, whole 16³ contour patches are hidden, so the decoder must rebuild them from the CT.
+  - The patches are seeded on boundary tokens, or on the corrupted region for half the masked cases, then grown into 1³ or 3³ token blocks.
+  - They are erased in the input contour (set to 0.5) *before* 3DINO, because its global attention would otherwise leak them through neighbouring tokens. Their tokens are then replaced by a learned mask token.
+  - Only cases with CT present are masked, and half of those by default.
+  - Evaluation is unchanged: nothing is masked at test time.
+- **Config:** `image_conditioning.contour_token_mask` (`models/dino_shape/dino_image_contour_autoencoder.py`). Without it, the model and checkpoints are unchanged.
+- **The run:** retrains C1I1 from the v3 study's own configs with masking added (arm `C1I1t`). It is then compared with C1I1 and C0I0 by region detection.
+- **Training check:** `train_token_mask_*` columns in `epoch_timing.csv` show the masked-case share, hidden tokens per case and the boundary share hidden.
+```bash
+ROI=Lung_L bash scripts/dino_shape/submit_ct_contour_token_mask.sh
+ROI=Lung_R bash scripts/dino_shape/submit_ct_contour_token_mask.sh
+```
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

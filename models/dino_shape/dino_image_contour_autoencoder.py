@@ -28,6 +28,15 @@ Design choices (see scripts/dino_shape/LUNG_L_CT_CONTOUR_NSRQA.md):
   segmenter comparison arm with the same architecture.
 * The encoder is frozen and the CT crop never changes between corruptions, so
   CT tokens can be cached per case during training.
+* ``contour_token_mask`` (opt-in, training only) hides whole 16^3 contour
+  patches so the decoder must rebuild them from CT, removing the copy-the-input
+  shortcut.  The patches are erased in the input contour (set to
+  ``fill_value``, "unknown") before 3DINO, because the encoder's global
+  attention would otherwise leak them through neighbouring tokens; their tokens
+  are then replaced by a learned mask token.  Patches are seeded on boundary
+  tokens, or on the corrupted region for a share of cases, and grown into
+  blocks.  Only cases with CT present are masked by default.  Evaluation is
+  unchanged.
 """
 from __future__ import annotations
 
@@ -63,7 +72,28 @@ DEFAULT_IMAGE_CFG: Dict[str, Any] = {
     "train_image_dropout": 0.3,
     "contour_input": "mask",          # mask | empty (CT-only segmenter arm)
     "cache_image_tokens": True,
+    "contour_token_mask": None,       # opt-in training-only patch masking (see module doc)
 }
+
+DEFAULT_CONTOUR_TOKEN_MASK: Dict[str, Any] = {
+    "enabled": False,
+    "probability": 0.5,               # share of (CT-present) training cases that get masked
+    "seed_fraction": [0.03, 0.12],    # per case, uniform: share of pool tokens chosen as seeds
+    "block_tokens": [1, 3],           # seed grown to a k^3 token block, k drawn from this list (odd)
+    "changed_seed_share": 0.5,        # share of masked cases seeded on the corrupted region
+    "fill_value": 0.5,                # erased contour voxels ("unknown" between 0 and 1)
+    "only_with_image": True,          # never mask a case whose CT is dropped
+}
+
+
+def contour_token_mask_cfg(icfg: Mapping) -> Dict[str, Any]:
+    out = dict(DEFAULT_CONTOUR_TOKEN_MASK)
+    out.update(dict(icfg.get("contour_token_mask") or {}))
+    blocks = [int(k) for k in out["block_tokens"]]
+    if not blocks or any(k < 1 or k % 2 == 0 for k in blocks):
+        raise ValueError(f"contour_token_mask.block_tokens must be odd and >= 1, got {blocks}")
+    out["block_tokens"] = blocks
+    return out
 
 
 def image_cfg(cfg: Mapping) -> Dict[str, Any]:
@@ -258,10 +288,17 @@ class ImageContourHead(nn.Module):
             spatial_context_dim=spatial_context_dim,
             spatial_context_hidden_dim=spatial_context_hidden_dim,
         )
+        # Learned replacement for hidden contour tokens; only built when masking is on,
+        # so earlier configs keep their exact parameter set (strict checkpoint loading).
+        self.token_mask = contour_token_mask_cfg(icfg)
+        self.contour_mask_token = (nn.Parameter(torch.zeros(int(embed_dim)))
+                                   if self.token_mask["enabled"] else None)
 
     @torch.no_grad()
     def stats(self) -> Dict[str, float]:
         out = self.fusion.stats()
+        if self.contour_mask_token is not None:
+            out["contour_mask_token_norm"] = float(self.contour_mask_token.detach().float().norm())
         for k, conv in enumerate(self.mask_decoder.image_injectors):
             out[f"image_injector{k}_weight_norm"] = float(conv.weight.detach().float().norm())
         return out
@@ -330,6 +367,53 @@ class Frozen3DINOImageContourAutoencoder(nn.Module):
             out.append(cached)
         return torch.cat(out, dim=0)
 
+    def _choose_hidden_tokens(self, padded_mask: torch.Tensor, image_present: torch.Tensor,
+                              padded_changed: torch.Tensor | None) -> torch.Tensor:
+        """Boolean token grid [B,1,gz,gy,gx] of contour patches to hide (training only)."""
+        tcfg = self.decoder.token_mask
+        ps = tuple(int(p) for p in self.patch_size)
+        frac = F.avg_pool3d(padded_mask.float(), kernel_size=ps, stride=ps)
+        boundary = (frac > 0) & (frac < 1)
+        changed_tok = (F.max_pool3d(padded_changed.float(), kernel_size=ps, stride=ps) > 0
+                       if padded_changed is not None else None)
+        hidden = torch.zeros_like(boundary)
+        dev = padded_mask.device
+        lo, hi = (float(v) for v in tcfg["seed_fraction"])
+        blocks = tcfg["block_tokens"]
+        n_cases = n_hidden = n_boundary_hidden = n_boundary = n_on_changed = 0
+        for b in range(padded_mask.shape[0]):
+            if bool(tcfg["only_with_image"]) and float(image_present[b]) < 0.5:
+                continue
+            if float(torch.rand(())) >= float(tcfg["probability"]):
+                continue
+            pool = boundary[b, 0]
+            if (changed_tok is not None and bool(changed_tok[b, 0].any())
+                    and float(torch.rand(())) < float(tcfg["changed_seed_share"])):
+                pool = changed_tok[b, 0]
+                n_on_changed += 1
+            if not bool(pool.any()):
+                continue
+            r = lo + (hi - lo) * float(torch.rand(()))
+            seeds = pool & (torch.rand(pool.shape, device=dev) < r)
+            if not bool(seeds.any()):  # at least one seed per masked case
+                idx = torch.nonzero(pool)
+                seeds = torch.zeros_like(pool)
+                seeds[tuple(idx[int(torch.randint(len(idx), ()))])] = True
+            k = blocks[int(torch.randint(len(blocks), ()))]
+            if k > 1:
+                seeds = F.max_pool3d(seeds[None, None].float(), k, stride=1, padding=k // 2)[0, 0] > 0
+            hidden[b, 0] = seeds
+            n_cases += 1
+            n_hidden += int(seeds.sum())
+            n_boundary_hidden += int((seeds & boundary[b, 0]).sum())
+            n_boundary += int(boundary[b, 0].sum())
+        self.last_token_mask_stats = {
+            "cases": padded_mask.shape[0], "masked_cases": n_cases, "seeded_on_changed": n_on_changed,
+            "hidden_tokens": n_hidden,
+            "boundary_hidden_fraction": n_boundary_hidden / max(n_boundary, 1),
+        }
+        return hidden
+
     def forward(
         self,
         binary_mask: torch.Tensor,
@@ -337,6 +421,7 @@ class Frozen3DINOImageContourAutoencoder(nn.Module):
         image_present: torch.Tensor | None = None,
         spatial_context: torch.Tensor | None = None,
         image_cache_keys: Sequence[str] | None = None,
+        contour_changed: torch.Tensor | None = None,
     ):
         if image is None:
             raise ValueError("Image-conditioned model requires the CT crop (image=...)")
@@ -351,7 +436,24 @@ class Frozen3DINOImageContourAutoencoder(nn.Module):
         original_size = tuple(int(v) for v in binary_mask.shape[2:])
         padded_mask, pad = self._pad(binary_mask, 0.0)
         padded_image, _ = self._pad(image, -1.0)  # air after normalisation
+        hidden = None
+        if self.training and self.decoder.contour_mask_token is not None:
+            padded_changed = self._pad(contour_changed, 0.0)[0] if contour_changed is not None else None
+            hidden = self._choose_hidden_tokens(padded_mask, image_present, padded_changed)
+            if bool(hidden.any()):
+                # Erase the hidden patches in the input itself: the encoder's global attention
+                # would otherwise carry them into the neighbouring tokens.
+                vox = F.interpolate(hidden.float(), size=tuple(padded_mask.shape[2:]), mode="nearest") > 0
+                fill = float(self.decoder.token_mask["fill_value"])
+                padded_mask = torch.where(vox, torch.full_like(padded_mask, fill), padded_mask)
+            else:
+                hidden = None
         mask_tokens, _ = self.encoder(padded_mask)
+        if hidden is not None:
+            if tuple(mask_tokens.shape[2:]) != tuple(hidden.shape[2:]):
+                raise RuntimeError(f"Token grid {tuple(mask_tokens.shape[2:])} != mask grid {tuple(hidden.shape[2:])}")
+            token = self.decoder.contour_mask_token.to(mask_tokens.dtype).view(1, -1, 1, 1, 1)
+            mask_tokens = torch.where(hidden, token, mask_tokens)
         image_tokens = self._encode_image(padded_image, image_cache_keys)
 
         fused = self.decoder.fusion(mask_tokens, image_tokens, image_present)

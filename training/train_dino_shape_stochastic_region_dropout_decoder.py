@@ -483,6 +483,9 @@ def run_epoch(model, loader, optimizer, device, cfg, train: bool, epoch: int):
     threshold = float(cfg.get("evaluation", {}).get("threshold", 0.5))
     image_dropout = float(image_cfg(cfg).get("train_image_dropout", 0.0)) if image_conditioning_enabled(cfg) else 0.0
     image_present_sum = 0.0
+    token_masking = getattr(getattr(model, "decoder", None), "contour_mask_token", None) is not None
+    token_mask_totals = {"masked_cases": 0, "seeded_on_changed": 0, "hidden_tokens": 0,
+                         "boundary_hidden_fraction_sum": 0.0}
     timing_cfg = cfg["training"].get("timing", {})
     timing_enabled = bool(timing_cfg.get("enabled", True))
     sync_cuda = bool(timing_cfg.get("sync_cuda", True))
@@ -536,6 +539,9 @@ def run_epoch(model, loader, optimizer, device, cfg, train: bool, epoch: int):
                 "image_present": present,
                 "image_cache_keys": [f"{split_tag}:{pid}" for pid in batch["patient_id"]],
             }
+            if token_masking:
+                # corrupted-region map: lets contour token masking seed on the error
+                image_kwargs["contour_changed"] = changed
 
         with torch.set_grad_enabled(train):
             _cuda_sync(device, timing_enabled and sync_cuda)
@@ -544,6 +550,12 @@ def run_epoch(model, loader, optimizer, device, cfg, train: bool, epoch: int):
                 logits, _ = model(corrupted, spatial_context=spatial_context, **image_kwargs)
             _cuda_sync(device, timing_enabled and sync_cuda)
             timing["forward_seconds"] += time.perf_counter() - t0
+            if token_masking and train:
+                s = getattr(model, "last_token_mask_stats", None) or {}
+                for key in ("masked_cases", "seeded_on_changed", "hidden_tokens"):
+                    token_mask_totals[key] += int(s.get(key, 0))
+                token_mask_totals["boundary_hidden_fraction_sum"] += (
+                    float(s.get("boundary_hidden_fraction", 0.0)) * int(s.get("masked_cases", 0)))
 
             t0 = time.perf_counter()
             with amp_context(device, precision):
@@ -609,6 +621,12 @@ def run_epoch(model, loader, optimizer, device, cfg, train: bool, epoch: int):
         timing["cuda_peak_reserved_gb"] = torch.cuda.max_memory_reserved(device) / 2**30
     metrics_out = {k: totals[k] / totals["n"] for k in keys}
     timing["image_present_fraction"] = image_present_sum / max(totals["n"], 1)
+    if token_masking and train:
+        m = token_mask_totals["masked_cases"]
+        timing["token_mask_case_fraction"] = m / max(totals["n"], 1)
+        timing["token_mask_on_changed_fraction"] = token_mask_totals["seeded_on_changed"] / max(m, 1)
+        timing["token_mask_hidden_tokens_per_case"] = token_mask_totals["hidden_tokens"] / max(m, 1)
+        timing["token_mask_boundary_hidden_fraction"] = token_mask_totals["boundary_hidden_fraction_sum"] / max(m, 1)
     return metrics_out, corruption_rows, timing
 
 
