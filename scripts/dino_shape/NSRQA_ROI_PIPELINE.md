@@ -95,9 +95,9 @@ VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=train ROI=Liver bash scripts/dino_shape/su
 - **Config:** `image_conditioning.contour_token_mask` (`models/dino_shape/dino_image_contour_autoencoder.py`). Without it, the model and checkpoints are unchanged.
 - **The run:** retrains C1I1 from the v3 study's own configs with masking added (arm `C1I1t`). It is then compared with C1I1 and C0I0 by region detection.
 - **Training check:** `train_token_mask_*` columns in `epoch_timing.csv` show the masked-case share, hidden tokens per case and the boundary share hidden.
+- **Per ROI:** region-truth settings follow the registry profile. Medium tubular ROIs (Esophagus) mask single tokens only by default: one 16³ patch (~24 mm) already spans the structure.
 ```bash
-ROI=Lung_L bash scripts/dino_shape/submit_ct_contour_token_mask.sh
-ROI=Lung_R bash scripts/dino_shape/submit_ct_contour_token_mask.sh
+for R in Lung_L Lung_R Heart Liver Esophagus; do ROI=$R bash scripts/dino_shape/submit_ct_contour_token_mask.sh; done
 ```
 
 To refit an already prepared ROI (before training):

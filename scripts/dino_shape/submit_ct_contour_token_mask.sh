@@ -16,14 +16,15 @@ set -euo pipefail
 #
 # Per seed: train (1 GPU task), Month3 + clean-approved eval, CT-absent eval.
 # Then region detection: C0I0 and C1I1 from OLD_STUDY/evaluations plus the new arm
-# (C1I1t) from STUDY_ROOT, with the large-solid truth settings of the generic pipeline.
+# (C1I1t) from STUDY_ROOT, with the ROI profile's region-truth settings.
 #
 #   ROI=Lung_L bash scripts/dino_shape/submit_ct_contour_token_mask.sh
 #   ROI=Lung_R bash scripts/dino_shape/submit_ct_contour_token_mask.sh
+#   (also Heart, Liver, Esophagus: any ROI with a v3 study and a large_solid or medium_tubular profile)
 #
 # Options: TM_PROBABILITY (0.5, share of CT-present training cases masked),
 # TM_CHANGED_SHARE (0.5, share of masked cases seeded on the corrupted region),
-# TM_SEED_FRACTION ("0.03 0.12"), TM_BLOCKS ("1 3"), SEEDS, EXCLUDE, CT_ABSENT, ARRAY_LIMIT,
+# TM_SEED_FRACTION ("0.03 0.12"), TM_BLOCKS ("1 3"; "1" for medium_tubular), SEEDS, EXCLUDE, CT_ABSENT, ARRAY_LIMIT,
 # OLD_STUDY (default <roi>_ct_contour_nsrqa_v3), STUDY_ROOT (default <roi>_ct_contour_nsrqa_v3_tokenmask).
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
@@ -39,9 +40,20 @@ ARRAY_LIMIT="${ARRAY_LIMIT:-}"
 TM_PROBABILITY="${TM_PROBABILITY:-0.5}"
 TM_CHANGED_SHARE="${TM_CHANGED_SHARE:-0.5}"
 TM_SEED_FRACTION="${TM_SEED_FRACTION:-0.03 0.12}"
-TM_BLOCKS="${TM_BLOCKS:-1 3}"
-# Large-solid truth settings (analysis.make_roi_pipeline_configs), as in the v3 region detection.
-REGION_ARGS="${REGION_ARGS:---t 4.5 --min-region-ml 0.5 --positive-ml 2.0 --min-component-ml 0.05}"
+# Region-truth settings and default block sizes follow the ROI's anatomy profile
+# (configs/dino_shape/all_roi_nsrqa_registry.yaml, analysis.make_roi_pipeline_configs),
+# as in its v3 region detection. A 16^3 token patch is ~24 mm, already wider than a
+# medium tubular structure, so those mask single tokens only (a 3^3 block would erase
+# a ~72 mm segment).
+REGISTRY="${PROJECT_ROOT}/configs/dino_shape/all_roi_nsrqa_registry.yaml"
+PROFILE="$(awk -v r="${ROI}:" '$1 == r { for (i = 1; i <= NF; i++) if ($i == "profile:") { p = $(i + 1); gsub(/[},]/, "", p); print p } }' "${REGISTRY}")"
+case "${PROFILE}" in
+  large_solid)    DEF_REGION="--t 4.5 --min-region-ml 0.5 --positive-ml 2.0 --min-component-ml 0.05"; DEF_BLOCKS="1 3" ;;
+  medium_tubular) DEF_REGION="--t 3.0 --min-region-ml 0.1 --positive-ml 0.5 --min-component-ml 0.02"; DEF_BLOCKS="1" ;;
+  *) echo "${ROI}: profile '${PROFILE}' has no region-truth settings (see ${REGISTRY})" >&2; exit 2 ;;
+esac
+TM_BLOCKS="${TM_BLOCKS:-${DEF_BLOCKS}}"
+REGION_ARGS="${REGION_ARGS:-${DEF_REGION}}"
 ARM=ct_contour_corruption_tokenmask
 
 cd "${PROJECT_ROOT}"
