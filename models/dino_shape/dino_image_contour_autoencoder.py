@@ -37,6 +37,13 @@ Design choices (see scripts/dino_shape/LUNG_L_CT_CONTOUR_NSRQA.md):
   tokens, or on the corrupted region for a share of cases, and grown into
   blocks.  Only cases with CT present are masked by default.  Evaluation is
   unchanged.
+* ``fusion: cross_attn`` replaces the per-position gate with cross-attention:
+  contour tokens query all CT tokens of the crop (2 pre-norm blocks, 3D
+  sine/cosine position code, width ``fusion_hidden_dim``), so CT evidence a few
+  tokens away from the contour edge can be used.  The result is added through a
+  zero-initialised per-channel ``gamma``, so it also starts as the contour-only
+  model.  In eval mode it records attention distance / locality / entropy on
+  boundary query tokens, reported by ``stats()``.
 """
 from __future__ import annotations
 
@@ -64,7 +71,13 @@ DEFAULT_IMAGE_CFG: Dict[str, Any] = {
     "ct_encoding": "auto",            # auto | hu | uint8_m1024_3324
     "quantize_to_uint8_grid": True,   # make raw-HU eval crops match uint8 training crops
     "hu_window": [-1000.0, 2000.0],   # mapped linearly to [-1, 1]
-    "fusion": "gated_add",            # gated_add | concat
+    "fusion": "gated_add",            # gated_add | concat | cross_attn
+    "fusion_hidden_dim": 256,         # gated_add MLP width; cross_attn attention width
+    "fusion_heads": 8,                # cross_attn only
+    "fusion_layers": 2,               # cross_attn only
+    "fusion_mlp_ratio": 2.0,          # cross_attn only
+    "fusion_dropout": 0.1,            # cross_attn only
+| concat
     "fusion_hidden_dim": 256,
     "image_skip_channels": 16,
     "image_skip_last_n_stages": 2,    # 0 disables the full-resolution CT stem
@@ -206,6 +219,189 @@ class ImageTokenFusion(nn.Module):
         }
 
 
+def _token_coords(grid: Sequence[int], device) -> torch.Tensor:
+    """[N, 3] float (z, y, x) token coordinates in token units, row-major like flatten(2)."""
+    axes = [torch.arange(int(n), device=device, dtype=torch.float32) for n in grid]
+    zz, yy, xx = torch.meshgrid(*axes, indexing="ij")
+    return torch.stack([zz.reshape(-1), yy.reshape(-1), xx.reshape(-1)], dim=1)
+
+
+def sincos_3d_position(grid: Sequence[int], dim: int, device) -> torch.Tensor:
+    """[N, dim] fixed 3D sine/cosine code; each axis gets an even share, any remainder is zero."""
+    per_axis = (int(dim) // 3) // 2 * 2
+    if per_axis < 2:
+        raise ValueError(f"cross-attention width {dim} too small for a 3D position code")
+    coords = _token_coords(grid, device)
+    freqs = 1.0 / (10000.0 ** (torch.arange(per_axis // 2, device=device, dtype=torch.float32) / (per_axis // 2)))
+    parts = []
+    for a in range(3):
+        ang = coords[:, a : a + 1] * freqs[None]
+        parts += [torch.sin(ang), torch.cos(ang)]
+    pe = torch.cat(parts, dim=1)
+    if pe.shape[1] < dim:
+        pe = F.pad(pe, (0, int(dim) - pe.shape[1]))
+    return pe
+
+
+class CrossAttentionBlock(nn.Module):
+    """Pre-norm block: contour stream queries the CT tokens, then an MLP."""
+
+    def __init__(self, dim: int, heads: int, mlp_ratio: float = 2.0, dropout: float = 0.1) -> None:
+        super().__init__()
+        if dim % heads:
+            raise ValueError(f"cross-attention width {dim} not divisible by {heads} heads")
+        self.heads, self.dropout = int(heads), float(dropout)
+        self.norm_q = nn.LayerNorm(dim)
+        self.norm_kv = nn.LayerNorm(dim)
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.proj = nn.Linear(dim, dim)
+        self.norm_mlp = nn.LayerNorm(dim)
+        hidden = int(round(dim * float(mlp_ratio)))
+        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Dropout(self.dropout), nn.Linear(hidden, dim))
+
+    def _split(self, t: torch.Tensor) -> torch.Tensor:
+        b, n, d = t.shape
+        return t.view(b, n, self.heads, d // self.heads).transpose(1, 2)  # [B,H,N,dh]
+
+    def forward(self, x: torch.Tensor, kv: torch.Tensor, pos: torch.Tensor, want_attn: bool = False):
+        b, n, d = x.shape
+        kvn = self.norm_kv(kv)
+        q = self._split(self.q(self.norm_q(x) + pos))
+        k = self._split(self.k(kvn + pos))
+        v = self._split(self.v(kvn))
+        attn = None
+        if want_attn:
+            # Explicit attention (eval only) so the weights can be inspected.
+            w = torch.softmax((q.float() @ k.float().transpose(-2, -1)) / math.sqrt(q.shape[-1]), dim=-1)
+            out = (w @ v.float()).to(x.dtype)
+            attn = w.detach()
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.proj(out.transpose(1, 2).reshape(b, n, d))
+        x = x + self.mlp(self.norm_mlp(x))
+        return x, attn
+
+
+class CrossAttentionTokenFusion(nn.Module):
+    """``fusion: cross_attn``: each contour token attends over all CT tokens of the crop.
+
+    The gated fusion mixes the two grids at the same token position only; here a
+    contour token can draw on CT evidence anywhere in the crop. The output is
+    ``contour + gamma * delta`` with ``gamma`` initialised at zero, so training
+    starts from the contour-only model as with ``gated_add``; CT-absent cases get
+    ``delta = 0``.
+
+    In eval mode (validation, evaluation) the last block's attention is summarised
+    on boundary query tokens: attention-weighted distance to the attended CT tokens
+    (in tokens, one token = 16 voxels), the share of attention within the 3x3x3
+    neighbourhood, and normalised entropy. ``stats()`` reports the means since the
+    previous call; a uniform-attention distance is given for reference.
+    """
+
+    def __init__(self, embed_dim: int, width: int = 256, heads: int = 8, layers: int = 2,
+                 mlp_ratio: float = 2.0, dropout: float = 0.1) -> None:
+        super().__init__()
+        e, w = int(embed_dim), int(width)
+        self.embed_dim, self.width = e, w
+        self.in_q = nn.Linear(e, w)
+        self.in_kv = nn.Linear(e, w)
+        self.blocks = nn.ModuleList([CrossAttentionBlock(w, heads, mlp_ratio, dropout) for _ in range(int(layers))])
+        self.norm_out = nn.LayerNorm(w)
+        self.out = nn.Linear(w, e)
+        self.gamma = nn.Parameter(torch.zeros(e))
+        self._pos_cache: Dict[Any, torch.Tensor] = {}
+        self._dist_cache: Dict[Any, torch.Tensor] = {}
+        self._reset_attn_stats()
+
+    def _reset_attn_stats(self) -> None:
+        self._attn = {"n": 0.0, "distance": 0.0, "local_mass": 0.0, "entropy": 0.0, "uniform_distance": 0.0}
+
+    def _pos(self, grid, device) -> torch.Tensor:
+        key = (tuple(grid), str(device))
+        if key not in self._pos_cache:
+            self._pos_cache[key] = sincos_3d_position(grid, self.width, device)
+        return self._pos_cache[key]
+
+    def _dist(self, grid, device) -> torch.Tensor:
+        key = (tuple(grid), str(device))
+        if key not in self._dist_cache:
+            c = _token_coords(grid, device)
+            self._dist_cache = {key: torch.cdist(c, c)}  # keep one grid only ([N,N] can be large)
+        return self._dist_cache[key]
+
+    @torch.no_grad()
+    def _record(self, attn: torch.Tensor, grid, present: torch.Tensor, query_weight: torch.Tensor | None) -> None:
+        # attn [B,H,N,M] float32
+        d = self._dist(grid, attn.device)
+        a = attn.mean(dim=1)  # [B,N,M]; distance and local mass are linear in the weights
+        dist = (a * d[None]).sum(-1)                                     # [B,N]
+        local = (a * (d[None] <= 1.75)).sum(-1)                          # self + 26 neighbours
+        ent = -(attn.clamp_min(1e-12).log() * attn).sum(-1).mean(1) / math.log(attn.shape[-1])  # [B,N]
+        wq = torch.ones_like(dist) if query_weight is None else query_weight.flatten(1).to(dist.dtype)
+        wq = wq * (present.to(dist.dtype).view(-1, 1) > 0.5)
+        if float(wq.sum()) <= 0:
+            return
+        s = float(wq.sum())
+        self._attn["n"] += s
+        self._attn["distance"] += float((dist * wq).sum())
+        self._attn["local_mass"] += float((local * wq).sum())
+        self._attn["entropy"] += float((ent * wq).sum())
+        self._attn["uniform_distance"] += float((d.mean(-1)[None] * wq).sum())
+
+    def forward(self, mask_tokens: torch.Tensor, image_tokens: torch.Tensor, present: torch.Tensor,
+                query_weight: torch.Tensor | None = None) -> torch.Tensor:
+        b, e = mask_tokens.shape[:2]
+        grid = tuple(int(v) for v in mask_tokens.shape[2:])
+        if tuple(image_tokens.shape[2:]) != grid:
+            raise RuntimeError(f"CT token grid {tuple(image_tokens.shape[2:])} != contour grid {grid}")
+        image_tokens = image_tokens.to(dtype=mask_tokens.dtype)
+        x = self.in_q(mask_tokens.flatten(2).transpose(1, 2))
+        kv = self.in_kv(image_tokens.flatten(2).transpose(1, 2))
+        pos = self._pos(grid, x.device).to(x.dtype)[None]
+        want = not self.training
+        attn = None
+        for blk in self.blocks:
+            x, attn = blk(x, kv, pos, want_attn=want)
+        if attn is not None:
+            self._record(attn, grid, present, query_weight)
+        delta = self.out(self.norm_out(x)).transpose(1, 2).reshape(b, e, *grid)
+        gamma = self.gamma.to(mask_tokens.dtype).view(1, -1, 1, 1, 1)
+        return mask_tokens + gamma * delta * _present_view(present, mask_tokens)
+
+    @torch.no_grad()
+    def stats(self) -> Dict[str, float]:
+        g = self.gamma.detach().float()
+        out = {"fusion_gamma_abs_mean": float(g.abs().mean()), "fusion_gamma_abs_max": float(g.abs().max())}
+        n = self._attn["n"]
+        if n > 0:
+            out.update({
+                "attn_boundary_queries": n,
+                "attn_mean_distance_tokens": self._attn["distance"] / n,
+                "attn_uniform_distance_tokens": self._attn["uniform_distance"] / n,
+                "attn_local_mass": self._attn["local_mass"] / n,
+                "attn_entropy_norm": self._attn["entropy"] / n,
+            })
+        self._reset_attn_stats()
+        return out
+
+
+FUSION_MODES = ("gated_add", "concat", "cross_attn")
+
+
+def build_token_fusion(embed_dim: int, icfg: Mapping) -> nn.Module:
+    mode = str(icfg["fusion"])
+    if mode == "cross_attn":
+        return CrossAttentionTokenFusion(
+            embed_dim, width=int(icfg["fusion_hidden_dim"]), heads=int(icfg["fusion_heads"]),
+            layers=int(icfg["fusion_layers"]), mlp_ratio=float(icfg["fusion_mlp_ratio"]),
+            dropout=float(icfg["fusion_dropout"]))
+    if mode not in FUSION_MODES:
+        raise ValueError(f"Unknown fusion mode: {mode} (one of {FUSION_MODES})")
+    return ImageTokenFusion(embed_dim, mode, int(icfg["fusion_hidden_dim"]))
+
+
 SKIP_INPUT_CHANNELS = {"ct": 1, "ct_mask": 2}
 
 
@@ -270,7 +466,7 @@ class ImageContourHead(nn.Module):
     def __init__(self, embed_dim: int, decoder_channels: Sequence[int], expected_steps: int,
                  icfg: Mapping, spatial_context_dim: int = 0, spatial_context_hidden_dim: int = 64) -> None:
         super().__init__()
-        self.fusion = ImageTokenFusion(embed_dim, icfg["fusion"], int(icfg["fusion_hidden_dim"]))
+        self.fusion = build_token_fusion(embed_dim, icfg)
         last_n = int(icfg["image_skip_last_n_stages"])
         self.skip_inputs = str(icfg.get("image_skip_inputs", "ct"))
         if self.skip_inputs not in SKIP_INPUT_CHANNELS:
@@ -456,7 +652,16 @@ class Frozen3DINOImageContourAutoencoder(nn.Module):
             mask_tokens = torch.where(hidden, token, mask_tokens)
         image_tokens = self._encode_image(padded_image, image_cache_keys)
 
-        fused = self.decoder.fusion(mask_tokens, image_tokens, image_present)
+        if isinstance(self.decoder.fusion, CrossAttentionTokenFusion):
+            # Boundary query tokens (partly inside the contour) for the attention summary.
+            boundary = None
+            if not self.training:
+                ps = tuple(int(p) for p in self.patch_size)
+                frac = F.avg_pool3d(padded_mask.float(), kernel_size=ps, stride=ps)
+                boundary = ((frac > 0) & (frac < 1)).float()
+            fused = self.decoder.fusion(mask_tokens, image_tokens, image_present, query_weight=boundary)
+        else:
+            fused = self.decoder.fusion(mask_tokens, image_tokens, image_present)
         skip = None
         if self.decoder.image_stem is not None:
             stem_in = padded_image

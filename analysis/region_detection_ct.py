@@ -70,11 +70,14 @@ ARMS = {  # label -> arm directory under --eval-root (postprocess job layout)
     "C1I0g": "contour_only_growth",
     # contour token masking (image_conditioning.contour_token_mask), own study (--arm-root)
     "C1I1t": "ct_contour_corruption_tokenmask",
+    # cross-attention fusion (image_conditioning.fusion: cross_attn), own study (--arm-root)
+    "C1I1x": "ct_contour_corruption_crossattn",
 }
 DEFAULT_ARMS = ["C0I0", "C1I0", "C0I1", "C1I1", "ct_only"]
 DIRECT = [("C1I1", "C0I0"), ("C1I1", "ct_only"), ("C1I1m", "C1I1"), ("C1I1m", "C0I0"),
           ("C1I1g", "C1I1"), ("C1I0g", "C1I0"), ("C1I1g", "C0I0"),
-          ("C1I1t", "C1I1"), ("C1I1t", "C0I0")]
+          ("C1I1t", "C1I1"), ("C1I1t", "C0I0"),
+          ("C1I1x", "C1I1"), ("C1I1x", "C0I0")]
 
 
 def arm_root(arm: str, args) -> Path:

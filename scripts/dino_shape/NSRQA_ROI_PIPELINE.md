@@ -99,6 +99,24 @@ VERSION=v3 GLOBAL_OFFSET_RULE=1 STAGE=train ROI=Liver bash scripts/dino_shape/su
 ```bash
 for R in Lung_L Lung_R Heart Liver Esophagus; do ROI=$R bash scripts/dino_shape/submit_ct_contour_token_mask.sh; done
 ```
+- **Result (Lung_L/Lung_R, 2026-12-10):** neutral. Ranking and clinical-flag AP were unchanged, there were small localisation gains (Lung_L deep-error recall +0.05), extra lung was still not trimmed, and the drop with the CT turned off was the same as C1I1's.
+
+**Cross-attention fusion** (experiment, 2026-12-14; `scripts/dino_shape/submit_ct_contour_crossattn.sh`):
+- **Why:** the gated fusion mixes CT and contour tokens at the same position only, and 3DINO's own attention runs within one scan. Contour tokens cannot reach CT evidence a few tokens away from the edge, such as the superior end of the heart.
+- **What it does:** `image_conditioning.fusion: cross_attn`.
+  - Contour tokens query all CT tokens of the crop, through 2 pre-norm blocks with 8 heads, width 256, and a 3D sine/cosine position code.
+  - The result is added through a zero-initialised per-channel `gamma`, so training starts from the contour-only model.
+  - With the CT absent, the attention contribution is off.
+- **The run:** retrains C1I1 from the v3 study's own configs with only the fusion changed (arm `C1I1x`). It is then compared with C1I1 and C0I0 by region detection.
+- **Mechanism check** (`image_guidance.csv`, validation, boundary query tokens):
+  - `attn_mean_distance_tokens` against `attn_uniform_distance_tokens`;
+  - `attn_local_mass` (attention share within the 3×3×3 token neighbourhood);
+  - `attn_entropy_norm`;
+  - `fusion_gamma_abs_mean`.
+  A mean distance near 0 with local mass near 1 means attention is acting like the gate.
+```bash
+for R in Heart Lung_L Lung_R; do ROI=$R bash scripts/dino_shape/submit_ct_contour_crossattn.sh; done
+```
 
 To refit an already prepared ROI (before training):
 ```bash
