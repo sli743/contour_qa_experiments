@@ -77,8 +77,6 @@ DEFAULT_IMAGE_CFG: Dict[str, Any] = {
     "fusion_layers": 2,               # cross_attn only
     "fusion_mlp_ratio": 2.0,          # cross_attn only
     "fusion_dropout": 0.1,            # cross_attn only
-| concat
-    "fusion_hidden_dim": 256,
     "image_skip_channels": 16,
     "image_skip_last_n_stages": 2,    # 0 disables the full-resolution CT stem
     "image_skip_inputs": "ct",        # ct | ct_mask (two-channel CT + contour stem)
