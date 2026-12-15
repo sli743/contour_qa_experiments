@@ -49,6 +49,7 @@ python -m analysis.audit_lung_fov_clipping \
   --splits training1 validation1 testing1 \
   --minor-loss-pct "${MINOR_LOSS_PCT}" \
   --major-loss-pct "${MAJOR_LOSS_PCT}" \
+  --center-method "${CENTER_METHOD:-foreground_centroid}" \
   ${patient_args[@]+"${patient_args[@]}"}
 
 echo "${ROI} FOV clipping audit complete"

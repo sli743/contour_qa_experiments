@@ -18,8 +18,12 @@ first-pass severity calibration instead; the fit config allows either.)
 The fit config also enables the end-truncation guard, the only addition to the lung
 method: draws that cut an S/I end segment off (held-out truncation) are redrawn.
 
-Prints shell assignments (GROUP, PROFILE, the profile's region-truth settings and
-config paths) for the driver script to eval.
+SpinalCord (REGION_PROFILE_BY_ROI, DATA_STUDY_BY_ROI): data and Month3 autoseg crops come
+from the coverage-safe large-FOV study (96x128x384, bounding-box midpoint centring; the
+all-ROI 288 mm crop clips most cords), and region truth uses the thin_tubular profile.
+
+Prints shell assignments (GROUP, PROFILE, DATA_STUDY, CENTER_METHOD, the profile's
+region-truth settings and config paths) for the driver script to eval.
 
   python -m analysis.make_roi_pipeline_configs --roi Heart --scratch /scratch/shaohan/contour_QA
 """
@@ -43,7 +47,26 @@ PROFILE_SETTINGS = {
                     "DEPTHS": "3,4.5,5.25,6,7.5"},
     "medium_tubular": {"TRUTH_T": 3.0, "MIN_REGION_ML": 0.1, "POSITIVE_ML": 0.5, "MIN_COMPONENT_ML": 0.02,
                        "DEPTHS": "1.5,2.25,3,3.75,4.5"},
+    # Unbranched thin tube (spinal cord, ~10-15 mm across, radius 5-7 mm). A 2.25 mm core
+    # excludes 1-voxel boundary jitter (depth <= 1.5 mm) but keeps end-segment errors, whose
+    # depth reaches the cord radius. Region core >= 0.1 mL ~ 2-3 mm of cord core; positive
+    # >= 0.3 mL ~ a 1 cm missing/extra segment. Provisional: check against the error fields.
+    "thin_tubular": {"TRUTH_T": 2.25, "MIN_REGION_ML": 0.1, "POSITIVE_ML": 0.3, "MIN_COMPONENT_ML": 0.01,
+                     "DEPTHS": "1.5,2.25,3,3.75"},
 }
+
+# Region-truth profile where the registry's corruption profile does not fit: the registry
+# lumps SpinalCord with the branching airways (thin_branching), but for region truth it is
+# a single unbranched tube. Other thin_branching ROIs stay unsupported.
+REGION_PROFILE_BY_ROI = {"SpinalCord": "thin_tubular"}
+
+# ROIs whose all-ROI temporal crops clip the structure: use a coverage-safe study with the
+# same month-temporal split instead (data paths, Month3 autoseg crops) and its centring.
+# SpinalCord: the all-ROI crop is 96x96x192 (288 mm in z) on the centroid, but approved
+# cords span 222-492 mm (median 342); the large-FOV study uses 96x128x384 (576 mm) on the
+# bounding-box midpoint, and every approved cord lies fully inside
+# (manifests/spinalcord_large_fov_coverage_audit.csv).
+DATA_STUDY_BY_ROI = {"SpinalCord": ("spinalcord_large_fov_month_temporal_NSRQA_study", "bbox_midpoint")}
 
 
 def main() -> None:
@@ -61,6 +84,8 @@ def main() -> None:
                     help="data-driven cap on the global offset, from training data only: the largest magnitude "
                          "whose median realized changed fraction on the training masks stays within the real "
                          "P95 changed_fraction_gt; pinned at the 1-voxel floor if even that is too large")
+    ap.add_argument("--no-data-override", action="store_true",
+                    help="use --temporal-study even for ROIs listed in DATA_STUDY_BY_ROI")
     args = ap.parse_args()
 
     roi, roi_lc = args.roi, args.roi.lower()
@@ -69,11 +94,16 @@ def main() -> None:
     if roi not in reg["rois"]:
         raise SystemExit(f"{roi} is not in {args.registry}")
     group, profile = reg["rois"][roi]["data_group"], reg["rois"][roi]["profile"]
-    if profile not in PROFILE_SETTINGS:
+    region_profile = REGION_PROFILE_BY_ROI.get(roi, profile)
+    if region_profile not in PROFILE_SETTINGS:
         raise SystemExit(f"{roi}: profile {profile} has no region-truth settings yet "
                          f"(supported: {', '.join(PROFILE_SETTINGS)}); thin structures are left out on purpose")
 
-    start = Path(args.temporal_study) / "configs" / roi / "nsrqa.yaml"
+    data_study, center_method = Path(args.temporal_study), "foreground_centroid"
+    if roi in DATA_STUDY_BY_ROI and not args.no_data_override:
+        name, center_method = DATA_STUDY_BY_ROI[roi]
+        data_study = scratch / name
+    start = data_study / "configs" / roi / "nsrqa.yaml"
     if not start.is_file():
         raise SystemExit(f"missing {start}: prepare the month-temporal all-ROI study first")
     start_cfg = yaml.safe_load(start.read_text(encoding="utf-8"))
@@ -122,9 +152,10 @@ def main() -> None:
     fit_path = fit_dir / "config.yaml"
     fit_path.write_text(yaml.safe_dump(fit, sort_keys=False), encoding="utf-8")
 
-    out = {"GROUP": group, "PROFILE": profile, "START_CONFIG": str(start),
+    out = {"GROUP": group, "PROFILE": region_profile, "START_CONFIG": str(start),
+           "DATA_STUDY": str(data_study), "CENTER_METHOD": center_method,
            "EF_CONFIG": str(ef_path), "EF_DIR": str(ef_dir),
-           "FIT_CONFIG": str(fit_path), "FIT_DIR": str(fit_dir), **PROFILE_SETTINGS[profile]}
+           "FIT_CONFIG": str(fit_path), "FIT_DIR": str(fit_dir), **PROFILE_SETTINGS[region_profile]}
     for k, v in out.items():
         print(f"{k}={shlex.quote(str(v))}")
 

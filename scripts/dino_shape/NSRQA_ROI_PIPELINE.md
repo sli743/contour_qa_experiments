@@ -129,6 +129,24 @@ for R in Heart Lung_L Lung_R; do ROI=$R bash scripts/dino_shape/submit_ct_contou
   - **Attention:** it is not local. The mean distance on boundary tokens equals the uniform value (Lung_L 6.79 vs 6.78 tokens, Heart 5.28 vs 5.31), with under 3% of attention in the 3×3×3 neighbourhood, and gamma stays about 0.01–0.02.
   - **Reading:** the CT is used as a global summary, so in practice the model behaves like the gate. A local window or distance bias would be the next variant, but only a small gain is expected.
 
+**SpinalCord** (2026-12-15):
+- **Why:** after Lung_L it has the most clinical P flags. Month 2 has 10 of 35, the most of any ROI; Month 3 has 7 of 57. Month 1 has none for any ROI, because the workbook has no Month-1 rows.
+- **Data:** the all-ROI crop is 96×96×192 (288 mm in z), centred on the centroid. Approved cords span 222–492 mm (median 342), so most are clipped, and clipping hides exactly the S/I extent errors that drive the clinical flags. The pipeline therefore uses the existing coverage-safe study `spinalcord_large_fov_month_temporal_NSRQA_study`:
+  - crop 96×128×384 (576 mm in z), centred on the approved bounding-box midpoint;
+  - the same planned month-temporal split (52/14/57 patients with a cord);
+  - every approved cord fully inside the crop (`manifests/spinalcord_large_fov_coverage_audit.csv`).
+  This is `DATA_STUDY_BY_ROI` in `analysis.make_roi_pipeline_configs`. The Month3 autoseg crops and the crop audit use the same bounding-box centring (`CENTER_METHOD=bbox_midpoint`).
+- **Region truth:** the `thin_tubular` profile (`REGION_PROFILE_BY_ROI`):
+  - truth depth 2.25 mm, which excludes 1-voxel jitter but keeps end segments;
+  - region core ≥ 0.1 mL, positive ≥ 0.3 mL (about a 1 cm missing or extra segment);
+  - score depths 1.5–3.75 mm.
+  These values are provisional: check them against the error fields after prep. The registry's `thin_branching` profile still drives the corruption severities.
+- **Truncation guard:** enabled as for every ROI. Its limit is the cord's real p95 endpoint error.
+- **Earlier result:** the old contour-only NSR-QA on the same large-FOV data had no ranking signal (Spearman ρ 0.01–0.17).
+```bash
+STAGE=prep ROI=SpinalCord VERSION=v3 GLOBAL_OFFSET_RULE=1 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+
 To refit an already prepared ROI (before training):
 ```bash
 REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh

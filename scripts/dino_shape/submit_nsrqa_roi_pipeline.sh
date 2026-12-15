@@ -28,6 +28,8 @@ set -euo pipefail
 # GLOBAL_OFFSET_MAX_MM (opt-in hand cap on the fitted global offset), GLOBAL_OFFSET_RULE=1 (opt-in
 # data-driven cap from training data: offset no larger than the real P95 changed fraction);
 # pass either to prep and train alike.
+# SpinalCord uses the coverage-safe large-FOV study (96x128x384, bounding-box centred) and the
+# thin_tubular region-truth profile (see analysis.make_roi_pipeline_configs).
 #   VERSION=v2 STAGE=prep ROI=Heart ...  -> *_v3method_v2 fit, *_family_validated_v2, *_ct_contour_nsrqa_v2
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
@@ -51,10 +53,11 @@ source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 jobid() { printf '%s' "$1" | cut -d';' -f1; }
 
-# GROUP PROFILE START_CONFIG EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
+# GROUP PROFILE START_CONFIG DATA_STUDY CENTER_METHOD EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
 CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule})"
 eval "${CFG_VARS}"
 echo "${ROI}: group ${GROUP}, profile ${PROFILE}; truth depth ${TRUTH_T} mm, region core >= ${MIN_REGION_ML} mL, positive >= ${POSITIVE_ML} mL; score depths ${DEPTHS}"
+echo "${ROI}: data ${DATA_STUDY} (crop centre: ${CENTER_METHOD})"
 
 if [[ "${STAGE}" == "prep" ]]; then
   if [[ -s "${V3_STUDY}/experiment_metadata.json" ]]; then
@@ -75,7 +78,7 @@ if [[ "${STAGE}" == "prep" ]]; then
     AUDIT="reused"
   else
     AUDIT="$(jobid "$(sbatch --parsable -p hugo --account=geoffrey_hugo --job-name="${TAG}_fov_audit" \
-      --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},ROI=${ROI},GROUP=${GROUP},CONFIG=${START_CONFIG},OUTPUT_DIR=${AUDIT_DIR},RAW_DATA_ROOT=${RAW_DATA_ROOT}" \
+      --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},ROI=${ROI},GROUP=${GROUP},CONFIG=${START_CONFIG},OUTPUT_DIR=${AUDIT_DIR},RAW_DATA_ROOT=${RAW_DATA_ROOT},CENTER_METHOD=${CENTER_METHOD}" \
       --output="${AUDIT_DIR}/slurm-%x-%j.out" --error="${AUDIT_DIR}/slurm-%x-%j.err" \
       jobs/lung_l_fov_clipping_audit.job)")"
   fi
@@ -99,7 +102,7 @@ if [[ "${STAGE}" == "prep" ]]; then
 
   PREP="$(jobid "$(sbatch --parsable -p hugo --account=geoffrey_hugo --job-name="${TAG}_prep" \
     --dependency="afterok:${FIT}" \
-    --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},ROI=${ROI},GROUP=${GROUP},STUDY_ROOT=${V3_STUDY},SEED=91,CALIBRATED_CONFIG=${FIT_DIR}/best_candidate_training_config.yaml,TEMPORAL_STUDY_ROOT=${TEMPORAL_STUDY},RAW_DATA_ROOT=${RAW_DATA_ROOT}" \
+    --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},ROI=${ROI},GROUP=${GROUP},STUDY_ROOT=${V3_STUDY},SEED=91,CALIBRATED_CONFIG=${FIT_DIR}/best_candidate_training_config.yaml,TEMPORAL_STUDY_ROOT=${DATA_STUDY},CENTER_METHOD=${CENTER_METHOD},RAW_DATA_ROOT=${RAW_DATA_ROOT}" \
     --output="${V3_STUDY}/logs/slurm-%x-%j.out" --error="${V3_STUDY}/logs/slurm-%x-%j.err" \
     jobs/lung_l_nsrqa_month_temporal_ablation_prepare.job)")"
 

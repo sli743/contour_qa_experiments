@@ -100,6 +100,10 @@ def main() -> None:
         raise RuntimeError(f"--roi {roi} does not match temporal reference config roi_name={ref_roi}")
     severity_source_roi = base.get("data", {}).get("roi_name", "unknown")
 
+    # The all-ROI study stores the planned split as "split"; the large-FOV SpinalCord study
+    # stores the same planned split as "planned_split" (identical patient lists).
+    if "split" not in split_summary and "planned_split" in split_summary:
+        split_summary["split"] = split_summary["planned_split"]
     split = split_summary.get("split", {})
     for key in ("training1", "validation1", "testing1"):
         if key not in split:

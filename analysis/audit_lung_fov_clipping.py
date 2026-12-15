@@ -50,6 +50,7 @@ from evaluation.actual_autoseg.preprocess_actual_autoseg import (
     raw_label,
     resample_to_reference,
     split_label_dir,
+    union_bbox_midpoint_physical,
     union_center_physical,
 )
 
@@ -141,6 +142,7 @@ def inspect_case(
     raw_root: Path,
     minor_pct: float,
     major_pct: float,
+    center_method: str = "foreground_centroid",
 ) -> Dict[str, object]:
     row: Dict[str, object] = {
         "patient_id": pid,
@@ -180,17 +182,19 @@ def inspect_case(
 
     _prefixed(row, "training_approved", _clip_stats(approved[roi], template, faces))
 
-    # The generator centered the box on the approved centre-ROI centroid; a large
-    # offset means the stored crop was not built the way this audit assumes.
+    # The generator centered the box on the approved centre ROIs (centroid, or bounding-box
+    # midpoint for the large-FOV SpinalCord crops); a large offset means the stored crop
+    # was not built the way this audit assumes.
+    centre_fn = union_bbox_midpoint_physical if center_method == "bbox_midpoint" else union_center_physical
     app_centre_used = [c for c in center_rois if c in approved] or [roi]
-    expected = union_center_physical([approved[c] for c in app_centre_used])
+    expected = centre_fn([approved[c] for c in app_centre_used])
     row["training_center_rois"] = ",".join(app_centre_used)
     row["training_center_offset_mm"] = (
         float(np.linalg.norm(image_center_physical(template) - expected)) if expected is not None else math.nan
     )
 
     auto_centre_used = [c for c in center_rois if c in autoseg]
-    center = union_center_physical([autoseg[c] for c in auto_centre_used]) if auto_centre_used else None
+    center = centre_fn([autoseg[c] for c in auto_centre_used]) if auto_centre_used else None
     if center is None:
         row["reason"] = "no raw autoseg for centre ROIs; autoseg-centered FOV not audited"
     else:
@@ -313,6 +317,8 @@ def main() -> None:
     p.add_argument("--minor-loss-pct", type=float, default=1.0)
     p.add_argument("--major-loss-pct", type=float, default=5.0)
     p.add_argument("--top-n", type=int, default=25)
+    p.add_argument("--center-method", choices=["foreground_centroid", "bbox_midpoint"], default="foreground_centroid",
+                   help="centre of both crop geometries; bbox_midpoint for the large-FOV SpinalCord study")
     args = p.parse_args()
 
     cf = load_yaml(Path(args.config))
@@ -335,6 +341,7 @@ def main() -> None:
                 row = inspect_case(
                     pid=pid, split=split, roi=args.roi, center_rois=center_rois, template_path=path,
                     raw_root=raw_root, minor_pct=args.minor_loss_pct, major_pct=args.major_loss_pct,
+                    center_method=args.center_method,
                 )
             except Exception as e:  # keep auditing the rest of the cohort
                 row = {"patient_id": pid, "split": split, "roi": args.roi, "status": "error", "reason": repr(e)}
@@ -356,6 +363,7 @@ def main() -> None:
         "roi": args.roi,
         "group": args.group,
         "center_rois": center_rois,
+        "center_method": args.center_method,
         "raw_data_root": str(raw_root),
         "splits": args.splits,
         "patients_filter": sorted(keep) if keep else None,

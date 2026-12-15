@@ -53,6 +53,7 @@ python -m evaluation.actual_autoseg.preprocess_actual_autoseg \
   --raw-data-root "${RAW_DATA_ROOT}" \
   --output-root "${STUDY_ROOT}/actual_autoseg_preprocessed" \
   --mode autoseg_centered \
+  --center-method "${CENTER_METHOD:-foreground_centroid}" \
   --splits testing1
 
 python - "${STUDY_ROOT}" "${REFERENCE_CONFIG}" "${ROI}" "${MIN_MONTH3}" <<'PY'
