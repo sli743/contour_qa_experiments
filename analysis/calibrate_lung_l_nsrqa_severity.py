@@ -53,6 +53,8 @@ from training.corruptions.stochastic_region_dropout import (
     stochastic_region_dropout,
     stochastic_region_dropout_corruption,
 )
+from training.corruptions.endpoint_si import EVENTS as ENDPOINT_EVENTS
+from training.corruptions.endpoint_si import endpoint_si, inferior_is_low_z_from_direction
 
 
 BRANCHES = [
@@ -328,10 +330,21 @@ def pair_metrics_plus(clean: np.ndarray, corrupted: np.ndarray, spacing_zyx: Seq
 
 def forced_branch(clean: np.ndarray, spacing_zyx: Sequence[float], spec: Mapping, branch: str,
                   rng: random.Random, severity_values: Mapping[str, float] | None = None,
-                  direction: str | None = None, cache_key: str | None = None) -> Tuple[np.ndarray, Dict]:
+                  direction: str | None = None, cache_key: str | None = None,
+                  inferior_is_low_z: bool | None = None) -> Tuple[np.ndarray, Dict]:
     """One draw of ``branch``; redrawn while it truncates an S/I end when the spec's
-    ``max_end_truncation_mm`` is set (same guard as training)."""
+    ``max_end_truncation_mm`` is set (same guard as training). ``endpoint_si`` is
+    never guarded (cutting an end is that corruption) and needs ``inferior_is_low_z``;
+    ``direction`` then forces its event (e.g. ``inferior_missing``) and
+    ``severity_values['endpoint_length_mm']`` its length."""
     original = clean.astype(bool, copy=False)
+    if branch == "endpoint_si":
+        sev = dict(severity_values or {})
+        work, meta = endpoint_si(original, spacing_zyx, spec.get("endpoint", {}), rng,
+                                 inferior_is_low_z=inferior_is_low_z, event=direction,
+                                 length_mm=sev.get("endpoint_length_mm"))
+        meta["branch"] = branch
+        return work.astype(bool), meta
     work, meta = redraw_if_truncated(
         lambda: _forced_branch_once(original, spacing_zyx, spec, branch, rng, severity_values, direction, cache_key),
         original, spacing_zyx, spec)
@@ -410,7 +423,8 @@ def audit_worker(task: Tuple) -> Dict:
         spacing = tuple(float(v) for v in ref.GetSpacing()[::-1])
         t = torch.from_numpy(clean.astype(np.float32, copy=False))[None]
         corrupted_t, _changed_t, meta = stochastic_region_dropout_corruption(
-            t, proposed_cfg, random.Random(int(seed)), cache_key=f"audit-{pid}"
+            t, proposed_cfg, random.Random(int(seed)), cache_key=f"audit-{pid}",
+            inferior_is_low_z=inferior_is_low_z_from_direction(ref.GetDirection()),
         )
         corrupted = corrupted_t.numpy()[0] > 0.5
         metrics = pair_metrics_plus(clean, corrupted, spacing)
@@ -477,17 +491,33 @@ def export_example_case(pid: int, label_path: Path, ct_path: Path, outdir: Path,
         ("global_boundary_offset_inward", "global_boundary_offset", "inward"),
         ("global_boundary_offset_outward", "global_boundary_offset", "outward"),
     ]
+    # Endpoint (S/I crop / extension) examples, one per active event, at the low end,
+    # middle or high end of that event's fitted length range.
+    srd = proposed_cfg["stochastic_region_dropout"]
+    endpoint_lengths: Dict[str, float] = {}
+    if float(srd.get("branch_probabilities", {}).get("endpoint_si", 0.0)) > 0:
+        ep = srd.get("endpoint", {})
+        frac = {"low": 0.0, "typical": 0.5, "high": 1.0}[stratum]
+        for event in ENDPOINT_EVENTS:
+            if float(ep.get("event_probabilities", {}).get(event, 0.0)) > 0:
+                lo, hi = [float(v) for v in ep["length_mm"][event]]
+                endpoint_lengths[event] = lo + frac * (hi - lo)
+                branch_specs.append((f"endpoint_{event}", "endpoint_si", event))
+    orientation = inferior_is_low_z_from_direction(ref.GetDirection())
     for j, (tag, branch, direction) in enumerate(branch_specs):
+        bvals = dict(svals)
+        if branch == "endpoint_si":
+            bvals["endpoint_length_mm"] = endpoint_lengths[direction]
         corr, meta = forced_branch(
-            clean, spacing, proposed_cfg["stochastic_region_dropout"], branch,
-            random.Random(int(seed) + j * 100003), svals, direction=direction,
-            cache_key=f"example-{stratum}-{pid}-{tag}",
+            clean, spacing, srd, branch,
+            random.Random(int(seed) + j * 100003), bvals, direction=direction,
+            cache_key=f"example-{stratum}-{pid}-{tag}", inferior_is_low_z=orientation,
         )
         outputs[tag] = corr
         metrics = pair_metrics_plus(clean, corr, spacing)
         rows.append({
             "patient_id": pid, "severity_stratum": stratum, "tag": tag,
-            **svals, **meta, **metrics,
+            **bvals, **meta, **metrics,
         })
 
     image_map: Dict[str, sitk.Image] = {"ct": ct, "clean": to_image(clean, ref)}

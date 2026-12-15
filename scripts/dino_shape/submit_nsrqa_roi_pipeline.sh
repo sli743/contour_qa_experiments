@@ -53,11 +53,17 @@ source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 jobid() { printf '%s' "$1" | cut -d';' -f1; }
 
-# GROUP PROFILE START_CONFIG DATA_STUDY CENTER_METHOD EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
-CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule})"
+# ENDPOINT_CORRUPTION=1 adds the endpoint_si branch (S/I crop / extension, fitted per
+# direction) to the fit; use it with a new VERSION. The train stage only reads the
+# settings (--print-only) and never rewrites the fit config.
+EP_FLAG=(); [[ "${ENDPOINT_CORRUPTION:-0}" == "1" ]] && EP_FLAG=(--endpoint-corruption)
+PRINT_FLAG=(); [[ "${STAGE}" == "train" ]] && PRINT_FLAG=(--print-only)
+# GROUP PROFILE START_CONFIG DATA_STUDY CENTER_METHOD EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR ENDPOINT TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
+CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
 eval "${CFG_VARS}"
 echo "${ROI}: group ${GROUP}, profile ${PROFILE}; truth depth ${TRUTH_T} mm, region core >= ${MIN_REGION_ML} mL, positive >= ${POSITIVE_ML} mL; score depths ${DEPTHS}"
 echo "${ROI}: data ${DATA_STUDY} (crop centre: ${CENTER_METHOD})"
+[[ "${STAGE}" == "prep" ]] && echo "${ROI}: endpoint_si branch (S/I crop / extension): $([[ "${ENDPOINT}" == "1" ]] && echo on || echo off)"
 
 if [[ "${STAGE}" == "prep" ]]; then
   if [[ -s "${V3_STUDY}/experiment_metadata.json" ]]; then
@@ -68,7 +74,7 @@ if [[ "${STAGE}" == "prep" ]]; then
     mv "${FIT_DIR}" "${FIT_DIR}_${STAMP}"
     mv "${V3_STUDY}" "${V3_STUDY}_${STAMP}"
     echo "Moved the previous fit and contour study to *_${STAMP}"
-    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule})"
+    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
     eval "${CFG_VARS}"
   fi
   mkdir -p "${AUDIT_DIR}" "${V3_STUDY}/logs"

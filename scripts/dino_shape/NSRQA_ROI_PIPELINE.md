@@ -146,6 +146,33 @@ for R in Heart Lung_L Lung_R; do ROI=$R bash scripts/dino_shape/submit_ct_contou
 ```bash
 STAGE=prep ROI=SpinalCord VERSION=v3 GLOBAL_OFFSET_RULE=1 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
 ```
+- **v3 prep check:** no clipped crops; all 57 Month-3 autoseg crops OK. But the v3 corruptions never cut an end: synthetic HD99 ≤ ~4 mm, against a real P90 of 36 mm. In 15 of 52 training cases the autoseg stops 15–48 mm short at the inferior end. Superior errors are ≤ 4.5 mm. One case runs 39 mm past the inferior end.
+
+**Endpoint branch `endpoint_si` (S/I crop / extension), v4** (2026-12-15). Opt-in with `ENDPOINT_CORRUPTION=1`; off for every other run.
+- **Corruption:** `training/corruptions/endpoint_si.py`. Four events:
+  - inferior crop and superior crop: whole axial slices removed from one end;
+  - inferior extension and superior extension: the end cross-section copied outward.
+
+  The anatomical side comes from the image direction (`inferior_is_low_z`). Cropping keeps at least half of the S/I extent.
+- **Fit** (`calibrate_endpoint_from_real` in the severity fit). It runs before the multiplier search and uses the same principle, realized-quantile matching to the real training errors, separately per direction:
+  - **Event:** a real endpoint error ≥ 6 mm (error-field `inferior_missing_mm` etc.).
+  - **Branch weight:** share of training cases with an event ÷ the non-clean probability. The five original branches keep their relative weights and share the rest.
+  - **Event shares:** proportional to the real counts, each at least 10% of the branch.
+  - **Length range:** the uniform [lo, hi] mm per event whose realized lengths best match the real P25/P50/P75/P90. Events with fewer than 3 real cases use a 6–45 mm prior.
+  - **Multiplier search:** then runs with the branch in the mixture, so the warp, noise and offset severities adjust to what endpoint_si already covers.
+  - **Truncation guard:** other branches may shorten an end by at most 6 mm.
+  - **Dropout targets:** come from missing components that do not touch an S/I end. If too few remain, the unfiltered targets are kept and this is recorded.
+- **Expected for SpinalCord:**
+  - prevalence 16/52, so about 38% of non-clean draws are endpoint draws;
+  - within the branch, about 70% inferior crop and 10% each for the other three events.
+- **Outputs:**
+  - `endpoint_calibration.json` and `endpoint_length_fit.csv` in the fit directory, plus a section in `report.md`;
+  - example-bank files `corrupted_input_endpoint_<event>_patient_<id>.nii.gz`, shown in `TrainingCorruptionExampleViewer`.
+- **Prepare:** accepts this one change to the frozen mixture (the five original branches scaled by one common factor, plus endpoint_si) and keeps it in the arm configs.
+```bash
+ENDPOINT_CORRUPTION=1 STAGE=prep ROI=SpinalCord VERSION=v4 GLOBAL_OFFSET_RULE=1 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+The train stage now only reads the settings (`--print-only`) and never rewrites the fit config.
 
 To refit an already prepared ROI (before training):
 ```bash

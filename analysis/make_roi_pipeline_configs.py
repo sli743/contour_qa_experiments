@@ -18,6 +18,9 @@ first-pass severity calibration instead; the fit config allows either.)
 The fit config also enables the end-truncation guard, the only addition to the lung
 method: draws that cut an S/I end segment off (held-out truncation) are redrawn.
 
+--endpoint-corruption (opt-in, any ROI) adds the endpoint_si branch (S/I crop / extension,
+fitted per direction from the real endpoint errors; training/corruptions/endpoint_si.py).
+
 SpinalCord (REGION_PROFILE_BY_ROI, DATA_STUDY_BY_ROI): data and Month3 autoseg crops come
 from the coverage-safe large-FOV study (96x128x384, bounding-box midpoint centring; the
 all-ROI 288 mm crop clips most cords), and region truth uses the thin_tubular profile.
@@ -86,6 +89,11 @@ def main() -> None:
                          "P95 changed_fraction_gt; pinned at the 1-voxel floor if even that is too large")
     ap.add_argument("--no-data-override", action="store_true",
                     help="use --temporal-study even for ROIs listed in DATA_STUDY_BY_ROI")
+    ap.add_argument("--endpoint-corruption", action="store_true",
+                    help="add the endpoint_si branch (S/I crop / extension), fitted per direction from the "
+                         "ROI's real endpoint errors (fit config endpoint_corruption). Off by default")
+    ap.add_argument("--print-only", action="store_true",
+                    help="print the shell assignments without (re)writing the configs (train stage)")
     args = ap.parse_args()
 
     roi, roi_lc = args.roi, args.roi.lower()
@@ -113,6 +121,15 @@ def main() -> None:
 
     ef_dir = scratch / f"{roi_lc}_error_field_characterization_v1"
     fit_dir = scratch / f"{roi_lc}_nsrqa_synthetic_severity_fit_{args.fit_suffix}"
+    out = {"GROUP": group, "PROFILE": region_profile, "START_CONFIG": str(start),
+           "DATA_STUDY": str(data_study), "CENTER_METHOD": center_method,
+           "EF_CONFIG": str(ef_dir / "config.yaml"), "EF_DIR": str(ef_dir),
+           "FIT_CONFIG": str(fit_dir / "config.yaml"), "FIT_DIR": str(fit_dir),
+           "ENDPOINT": int(args.endpoint_corruption), **PROFILE_SETTINGS[region_profile]}
+    if args.print_only:
+        for k, v in out.items():
+            print(f"{k}={shlex.quote(str(v))}")
+        return
     for d in (ef_dir, fit_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -147,15 +164,27 @@ def main() -> None:
     if args.global_offset_cap_rule:
         fit["global_offset_cap"] = {"enabled": True, "metric": "changed_fraction_gt", "quantile": 0.95,
                                     "case_statistic": "median", "step_mm": 0.075}
+    if args.endpoint_corruption:
+        # S/I crop / extension branch (training/corruptions/endpoint_si.py). An event is a
+        # real endpoint error >= 6 mm (4 slices; shorter differences stay with the surface
+        # branches, and the guard keeps those from cutting more). Every event keeps >= 10%
+        # of the branch so rare directions are still trained; events with < 3 real cases
+        # use the prior range 6-45 mm (SpinalCord real ends: 9-48 mm). Cropping keeps at least
+        # half of the S/I extent.
+        fit["endpoint_corruption"] = {
+            "enabled": True, "min_event_mm": 6.0, "event_floor_share": 0.10, "max_branch_share": 0.6,
+            "min_events_for_fit": 3, "max_fraction_of_length": 0.5,
+            "quantiles": [0.25, 0.5, 0.75, 0.9], "draws_per_candidate": 4000,
+            "prior_length_mm": {e: [6.0, 45.0] for e in
+                                ("inferior_missing", "superior_missing", "inferior_excess", "superior_excess")},
+        }
+        # End-touching missing components are end crops now; dropout fits the others.
+        fit["dropout_component_calibration"]["exclude_end_components"] = True
     fit["output"] = {"directory": str(fit_dir),
                      "recommended_experiment_name": f"dino_shape_stochastic_region_dropout_{roi}_metric_fit_{args.fit_suffix}"}
     fit_path = fit_dir / "config.yaml"
     fit_path.write_text(yaml.safe_dump(fit, sort_keys=False), encoding="utf-8")
 
-    out = {"GROUP": group, "PROFILE": region_profile, "START_CONFIG": str(start),
-           "DATA_STUDY": str(data_study), "CENTER_METHOD": center_method,
-           "EF_CONFIG": str(ef_path), "EF_DIR": str(ef_dir),
-           "FIT_CONFIG": str(fit_path), "FIT_DIR": str(fit_dir), **PROFILE_SETTINGS[region_profile]}
     for k, v in out.items():
         print(f"{k}={shlex.quote(str(v))}")
 

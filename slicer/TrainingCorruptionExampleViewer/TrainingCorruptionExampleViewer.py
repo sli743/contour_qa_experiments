@@ -18,6 +18,11 @@ CONTOUR_SPECS = [
     ("dropout", "Stochastic dropout", "corrupted_input_stochastic_region_dropout_patient_{pid}.nii.gz", (0.95, 0.90, 0.05)),
     ("offset_in", "Global offset inward", "corrupted_input_global_boundary_offset_inward_patient_{pid}.nii.gz", (0.55, 0.25, 1.00)),
     ("offset_out", "Global offset outward", "corrupted_input_global_boundary_offset_outward_patient_{pid}.nii.gz", (1.00, 0.15, 0.10)),
+    # Endpoint branch (S/I crop / extension); only in banks fitted with endpoint_corruption.
+    ("ep_inf_crop", "Inferior crop", "corrupted_input_endpoint_inferior_missing_patient_{pid}.nii.gz", (0.10, 0.45, 1.00)),
+    ("ep_sup_crop", "Superior crop", "corrupted_input_endpoint_superior_missing_patient_{pid}.nii.gz", (0.00, 0.65, 0.55)),
+    ("ep_inf_ext", "Inferior extension", "corrupted_input_endpoint_inferior_excess_patient_{pid}.nii.gz", (0.85, 0.35, 0.20)),
+    ("ep_sup_ext", "Superior extension", "corrupted_input_endpoint_superior_excess_patient_{pid}.nii.gz", (0.70, 0.55, 0.10)),
 ]
 
 AUX_SPECS = [
@@ -33,6 +38,10 @@ CORRUPTION_TAGS = [
     ("stochastic_region_dropout", "Stochastic dropout"),
     ("global_boundary_offset_inward", "Global offset inward"),
     ("global_boundary_offset_outward", "Global offset outward"),
+    ("endpoint_inferior_missing", "Inferior crop"),
+    ("endpoint_superior_missing", "Superior crop"),
+    ("endpoint_inferior_excess", "Inferior extension"),
+    ("endpoint_superior_excess", "Superior extension"),
 ]
 
 

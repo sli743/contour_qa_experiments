@@ -57,13 +57,14 @@ def apply_nsrqa_corruption(
         Binary ``[1, z, y, x]`` CPU tensor from the approved contour.
     inferior_is_low_z:
         True when decreasing NumPy array-z moves toward patient inferior.
-        The legacy backend ignores this flag; the SpinalCord endpoint model uses
+        The legacy backend uses it only in its optional endpoint_si branch; the SpinalCord endpoint model uses
         it so superior/inferior corruption does not depend on file orientation.
     """
     backend = corruption_backend(cfg)
     if backend == LEGACY_BACKEND:
+        # The orientation is used only by the optional endpoint_si (S/I crop/extend) branch.
         corrupted, changed, metadata = stochastic_region_dropout_corruption(
-            target, cfg, rng, cache_key=cache_key
+            target, cfg, rng, cache_key=cache_key, inferior_is_low_z=bool(inferior_is_low_z)
         )
         meta = dict(metadata)
         meta["corruption_backend"] = backend

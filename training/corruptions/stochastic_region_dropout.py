@@ -27,6 +27,7 @@ from training.corruptions.deformation_noise import (
     signed_distance_noise,
     smooth_random_warp,
 )
+from training.corruptions.endpoint_si import endpoint_si
 
 
 _STRUCTURE_6 = ndimage.generate_binary_structure(3, 1)
@@ -750,8 +751,15 @@ def stochastic_region_dropout_corruption(
     cfg: Dict,
     rng: random.Random,
     cache_key: str | None = None,
+    inferior_is_low_z: bool | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
-    """Mixed corruption distribution for the first dropout experiment."""
+    """Mixed corruption distribution for the first dropout experiment.
+
+    ``inferior_is_low_z`` (image orientation) is needed only by the ``endpoint_si``
+    branch (S/I crop / extension), which is off unless the config gives it a weight.
+    The end-truncation guard does not apply to that branch: there, cutting an end is
+    the corruption itself.
+    """
     overall_start = time.perf_counter()
     if clean.ndim != 4 or clean.shape[0] != 1:
         raise ValueError(f"Expected [1,D,H,W], got {tuple(clean.shape)}")
@@ -774,8 +782,9 @@ def stochastic_region_dropout_corruption(
             "stochastic_region_dropout",
             "global_boundary_offset",
             "stochastic_region_growth",  # off unless configured (older configs unchanged)
+            "endpoint_si",  # off unless configured (older configs unchanged)
         ]
-        defaults = [0.10, 0.20, 0.15, 0.20, 0.15, 0.0]
+        defaults = [0.10, 0.20, 0.15, 0.20, 0.15, 0.0, 0.0]
         weights = [float(branches.get(name, default)) for name, default in zip(names, defaults)]
         total = sum(weights)
         if total <= 0:
@@ -814,6 +823,10 @@ def stochastic_region_dropout_corruption(
         elif branch == "stochastic_region_growth":
             out, x = stochastic_region_growth(original, spacing_zyx, spec.get("growth", {}), rng, cache_key=cache_key)
             m.update(x)
+        elif branch == "endpoint_si":
+            out, x = endpoint_si(original, spacing_zyx, spec.get("endpoint", {}), rng,
+                                 inferior_is_low_z=inferior_is_low_z)
+            m.update(x)
         else:  # clean
             out = original.copy()
         return out, m
@@ -821,10 +834,11 @@ def stochastic_region_dropout_corruption(
     if branch == "clean":
         result = original.copy()
     else:
-        result, meta = redraw_if_truncated(draw, original, spacing_zyx, spec)
+        result, meta = draw() if branch == "endpoint_si" else redraw_if_truncated(draw, original, spacing_zyx, spec)
         metadata.update(meta)
         if any(int(meta.get(k, 0)) for k in ("dropout_rejected_to_clean", "global_boundary_offset_rejected_to_clean",
-                                              "growth_rejected_to_clean", "end_truncation_rejected_to_clean")):
+                                              "growth_rejected_to_clean", "end_truncation_rejected_to_clean",
+                                              "endpoint_rejected_to_clean")):
             metadata["requested_branch"] = branch
             metadata["branch"] = "rejected_to_clean"
     metadata["branch_corruption_seconds"] = time.perf_counter() - branch_start

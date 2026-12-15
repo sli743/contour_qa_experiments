@@ -53,6 +53,31 @@ def close(a: float, b: float, tol: float = 1e-8) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+def endpoint_branch_scale(spec: Dict) -> float:
+    """Factor the original branches were scaled by to make room for endpoint_si.
+
+    1.0 without the endpoint branch. With it (fit config endpoint_corruption), the
+    severity fit gives endpoint_si a share s of the non-clean draws and scales the
+    five original branches by (1 - s), keeping their relative weights.
+    """
+    got = spec.get("branch_probabilities", {})
+    if float(got.get("endpoint_si", 0.0)) <= 0:
+        return 1.0
+    if "endpoint" not in spec:
+        raise KeyError("endpoint_si has a weight but the config has no endpoint block")
+    return sum(float(got.get(k, 0.0)) for k in EXPECTED_BRANCHES) / sum(EXPECTED_BRANCHES.values())
+
+
+def frozen_branch_probabilities(spec: Dict) -> Dict[str, float]:
+    """The original mixture, plus the fitted endpoint_si weight when that branch is on."""
+    scale = endpoint_branch_scale(spec)
+    if scale == 1.0:
+        return copy.deepcopy(EXPECTED_BRANCHES)
+    out = {k: v * scale for k, v in EXPECTED_BRANCHES.items()}
+    out["endpoint_si"] = float(spec["branch_probabilities"]["endpoint_si"])
+    return out
+
+
 def validate_original_family_set(cfg: Dict) -> None:
     if "stochastic_region_dropout" not in cfg:
         raise KeyError("Calibrated config has no stochastic_region_dropout section")
@@ -67,12 +92,15 @@ def validate_original_family_set(cfg: Dict) -> None:
     missing = [k for k in EXPECTED_BRANCHES if k not in got]
     if missing:
         raise KeyError(f"Missing original NSR-QA branch probabilities: {missing}")
+    # The only allowed change is the fitted endpoint_si branch, which rescales the
+    # original five by one common factor.
+    scale = endpoint_branch_scale(spec)
     mismatched = {
-        k: {"expected": v, "got": float(got[k])}
+        k: {"expected": v * scale, "got": float(got[k])}
         for k, v in EXPECTED_BRANCHES.items()
-        if not close(float(got[k]), v)
+        if not close(float(got[k]), v * scale, tol=1e-6)
     }
-    extra = sorted(set(got) - set(EXPECTED_BRANCHES))
+    extra = sorted(set(got) - set(EXPECTED_BRANCHES) - ({"endpoint_si"} if scale != 1.0 else set()))
     if mismatched or extra:
         raise ValueError(
             "Calibrated config no longer matches the frozen original NSR-QA family set. "
@@ -96,7 +124,7 @@ def arm_config(base: Dict, study_root: Path, arm: str, seed: int) -> Dict:
     if arm == "nsrqa_corruption":
         # Preserve calibrated severity and the original final NSR-QA mixture exactly.
         spec["clean_probability"] = EXPECTED_CLEAN
-        spec["branch_probabilities"] = copy.deepcopy(EXPECTED_BRANCHES)
+        spec["branch_probabilities"] = frozen_branch_probabilities(spec)
         intervention = (
             "Original final NSR-QA corruption families/probabilities with Lung_L "
             "severity calibrated from current training1 real-error geometry."
@@ -106,7 +134,7 @@ def arm_config(base: Dict, study_root: Path, arm: str, seed: int) -> Dict:
         # Keep all latent branch parameters in the config so every other setting
         # stays byte-for-byte comparable where possible.
         spec["clean_probability"] = 1.0
-        spec["branch_probabilities"] = copy.deepcopy(EXPECTED_BRANCHES)
+        spec["branch_probabilities"] = frozen_branch_probabilities(spec)
         intervention = (
             "Identity-input baseline: no synthetic corruption is inserted into training "
             "or validation; same trainer, model, loss weights, data splits and optimizer."
@@ -120,8 +148,9 @@ def arm_config(base: Dict, study_root: Path, arm: str, seed: int) -> Dict:
         "arm": arm,
         "seed": int(seed),
         "intervention": intervention,
-        "new_corruption_families_added": False,
-        "explicit_cut_training": False,
+        "new_corruption_families_added": endpoint_branch_scale(spec) != 1.0,
+        "explicit_cut_training": endpoint_branch_scale(spec) != 1.0,
+        "branch_probabilities_used": dict(spec["branch_probabilities"]),
         "primary_real_world_question": (
             "Does benchmark-independent NSR-QA corruption training improve ranking signals "
             "on real Lung_L autosegmentations relative to identity-only training?"

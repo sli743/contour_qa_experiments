@@ -50,6 +50,11 @@ import pandas as pd
 import SimpleITK as sitk
 import yaml
 
+from training.corruptions.endpoint_si import (
+    EVENTS as ENDPOINT_EVENTS,
+    inferior_is_low_z_from_direction,
+    max_endpoint_slices,
+)
 from analysis.calibrate_lung_l_nsrqa_severity import (
     build_patient_index,
     export_example_case,
@@ -63,13 +68,22 @@ from analysis.calibrate_lung_l_nsrqa_severity import (
 )
 
 
-BRANCHES = [
+BASE_BRANCHES = [
     "smooth_warp",
     "distance_noise",
     "combined",
     "stochastic_region_dropout",
     "global_boundary_offset",
 ]
+# endpoint_si (S/I crop / extension) is added only when the fit config enables
+# endpoint_corruption; with zero weight it gets no samples and no validity check,
+# so every other fit is unchanged.
+BRANCHES = BASE_BRANCHES + ["endpoint_si"]
+
+
+def active_branches(training_cfg: Mapping) -> List[str]:
+    weights = training_cfg["stochastic_region_dropout"].get("branch_probabilities", {})
+    return [b for b in BRANCHES if float(weights.get(b, 0.0)) > 0]
 
 # Per-process image cache. Candidate fitting is deliberately parallelized by
 # candidate, and each worker reuses its already-loaded training masks.
@@ -116,7 +130,7 @@ def assert_original_mixture(training_cfg: Mapping, cfg: Mapping) -> None:
             f"clean_probability changed: {clean} != {expected['clean_probability']}"
         )
     got = spec.get("branch_probabilities", {})
-    for branch in BRANCHES:
+    for branch in BASE_BRANCHES:
         gv = float(got.get(branch, -1.0))
         ev = float(expected["branch_probabilities"][branch])
         if not math.isclose(gv, ev, abs_tol=1e-8):
@@ -203,26 +217,54 @@ def calibrate_dropout_from_real_components(
     # cannot reproduce (no-op draws), so a depth floor and/or picking each
     # patient's deepest qualifying component can be requested instead.
     min_depth = float(calibration_cfg.get("min_target_depth_mm", 0.0))
-    if min_depth > 0:
-        x = x[x["max_depth_from_approved_surface_mm"] >= min_depth]
     selection = str(calibration_cfg.get("target_selection", "largest"))
-    if selection == "largest":
-        x = x[pd.to_numeric(x["component_rank_by_volume"], errors="coerce").eq(1)]
-    elif selection == "deepest":
-        x = (x.sort_values(["patient_id", "max_depth_from_approved_surface_mm", "fraction_approved_volume"],
-                           ascending=[True, False, False])
-              .drop_duplicates("patient_id", keep="first"))
-    else:
+    if selection not in ("largest", "deepest"):
         raise ValueError(f"dropout_component_calibration.target_selection must be largest|deepest, got {selection}")
-    x = x[
-        np.isfinite(x["fraction_approved_volume"])
-        & np.isfinite(x["max_depth_from_approved_surface_mm"])
-        & np.isfinite(x["surface_footprint_fraction"])
-        & (x["fraction_approved_volume"] > 0)
-        & (x["max_depth_from_approved_surface_mm"] > 0)
-        & (x["surface_footprint_fraction"] > 0)
-    ].copy()
     min_cases = int(calibration_cfg.get("minimum_component_cases", 8))
+
+    def select_targets(comp: pd.DataFrame, rerank: bool) -> pd.DataFrame:
+        if min_depth > 0:
+            comp = comp[comp["max_depth_from_approved_surface_mm"] >= min_depth]
+        if selection == "largest":
+            if rerank:  # largest of the remaining components per case
+                comp = (comp.sort_values(["patient_id", "fraction_approved_volume"], ascending=[True, False])
+                            .drop_duplicates("patient_id", keep="first"))
+            else:
+                comp = comp[pd.to_numeric(comp["component_rank_by_volume"], errors="coerce").eq(1)]
+        else:
+            comp = (comp.sort_values(["patient_id", "max_depth_from_approved_surface_mm", "fraction_approved_volume"],
+                                     ascending=[True, False, False])
+                        .drop_duplicates("patient_id", keep="first"))
+        return comp[
+            np.isfinite(comp["fraction_approved_volume"])
+            & np.isfinite(comp["max_depth_from_approved_surface_mm"])
+            & np.isfinite(comp["surface_footprint_fraction"])
+            & (comp["fraction_approved_volume"] > 0)
+            & (comp["max_depth_from_approved_surface_mm"] > 0)
+            & (comp["surface_footprint_fraction"] > 0)
+        ].copy()
+
+    # With the endpoint_si branch on, missing components at an S/I end are end crops,
+    # which that branch models; dropout targets then come from each case's largest
+    # remaining component. Falls back to the unfiltered targets (recorded) if fewer
+    # than minimum_component_cases remain.
+    end_exclusion = "off"
+    selected = None
+    if bool(calibration_cfg.get("exclude_end_components", False)):
+        ends = ["touches_inferior_extent", "touches_superior_extent"]
+        if set(ends) <= set(x.columns):
+            at_end = np.zeros(len(x), dtype=bool)
+            for col in ends:
+                at_end |= x[col].astype(str).str.lower().isin({"true", "1", "1.0"}).to_numpy()
+            trial = select_targets(x[~at_end], rerank=True)
+            if len(trial) >= min_cases:
+                selected = trial
+                end_exclusion = f"excluded {int(at_end.sum())} end components; {len(trial)} targets"
+            else:
+                end_exclusion = f"skipped: only {len(trial)} targets without end components"
+        else:
+            end_exclusion = "skipped: error_components.csv has no touches_*_extent columns"
+    x = selected if selected is not None else select_targets(x, rerank=False)
     if len(x) < min_cases:
         raise RuntimeError(
             f"Only {len(x)} penetrating largest-missing components remain; need {min_cases}"
@@ -241,6 +283,7 @@ def calibrate_dropout_from_real_components(
         "source": (f"{selection} significant penetrating missing component per training case"
                    + (f", depth >= {min_depth:g} mm" if min_depth > 0 else "")),
         "target_selection": selection,
+        "end_component_exclusion": end_exclusion,
         "min_target_depth_mm": min_depth,
         "n_components": int(len(x)),
         "winsor_quantiles": [qlo, qhi],
@@ -500,6 +543,7 @@ def objective_from_rows(
 def family_validity_summary(
     rows: Sequence[Mapping],
     validity_cfg: Mapping,
+    branches: Sequence[str] = tuple(BASE_BRANCHES),
 ) -> Tuple[bool, List[Dict]]:
     """Summarize whether every active non-clean branch realizes corruptions.
 
@@ -520,7 +564,7 @@ def family_validity_summary(
     frame = pd.DataFrame(rows)
     summaries: List[Dict] = []
     overall_ok = True
-    for branch in BRANCHES:
+    for branch in branches:
         g = frame[frame["branch"].astype(str).eq(branch)] if len(frame) else pd.DataFrame()
         n = int(len(g))
         if n:
@@ -691,9 +735,9 @@ def simulate_candidate(
         candidate_cfg = config_with_multipliers(initial_cfg, multipliers, limits)
         spec = candidate_cfg["stochastic_region_dropout"]
         rows: List[Dict] = []
-        branch_noops = {b: [0, 0] for b in BRANCHES}
+        branch_noops = {b: [0, 0] for b in active_branches(candidate_cfg)}
         for sample_id, pid, branch, seed in tasks:
-            _ref, clean, spacing = _load_mask_cached(label_paths[int(pid)])
+            ref, clean, spacing = _load_mask_cached(label_paths[int(pid)])
             corrupted, meta = forced_branch(
                 clean,
                 spacing,
@@ -701,6 +745,7 @@ def simulate_candidate(
                 branch,
                 random.Random(int(seed)),
                 cache_key=f"severity-fit-{pid}",
+                inferior_is_low_z=inferior_is_low_z_from_direction(ref.GetDirection()),
             )
             changed = np.logical_xor(clean, corrupted)
             changed_fraction = float(changed.sum() / max(int(clean.sum()), 1))
@@ -727,7 +772,7 @@ def simulate_candidate(
                 **metrics,
             })
         objective, summary, breakdown = objective_from_rows(rows, target, objective_cfg)
-        families_valid, family_rows = family_validity_summary(rows, validity_cfg)
+        families_valid, family_rows = family_validity_summary(rows, validity_cfg, active_branches(candidate_cfg))
         unconstrained_objective = float(objective)
         family_penalty = family_validity_search_penalty(family_rows, validity_cfg)
         if np.isfinite(objective):
@@ -878,7 +923,7 @@ def validation_sample_worker(task: Tuple) -> Dict:
             sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
         except Exception:
             pass
-        _ref, clean, spacing = _load_mask_cached(label_path)
+        ref, clean, spacing = _load_mask_cached(label_path)
         corrupted, meta = forced_branch(
             clean,
             spacing,
@@ -886,6 +931,7 @@ def validation_sample_worker(task: Tuple) -> Dict:
             branch,
             random.Random(int(seed)),
             cache_key=f"severity-validation-{pid}",
+            inferior_is_low_z=inferior_is_low_z_from_direction(ref.GetDirection()),
         )
         changed = np.logical_xor(clean, corrupted)
         changed_fraction = float(changed.sum() / max(int(clean.sum()), 1))
@@ -1031,6 +1077,28 @@ def write_report(
         f"Clean probability (not fitted): {clean_prob:.3f}",
         f"Branch probabilities (not fitted): `{json.dumps(best_cfg['stochastic_region_dropout']['branch_probabilities'], sort_keys=True)}`",
         "",
+    ]
+    ep = best_cfg.get("study_metadata", {}).get("endpoint_calibration")
+    if ep:
+        lines += [
+            "## Endpoint branch (S/I crop / extension)",
+            "",
+            f"Enabled. {ep['cases_with_event']}/{ep['n_real_cases']} training cases have a real S/I endpoint error "
+            f">= {ep['min_event_mm']:g} mm, so endpoint_si takes {ep['branch_share_of_nonclean']:.3f} of non-clean draws; "
+            "the other branches keep their relative weights (the probabilities above are after this rescaling). "
+            f"Each event has at least {ep['event_floor_share']:g} of the branch. Lengths are fitted per event by "
+            "realized-quantile matching (endpoint_length_fit.csv); events with too few real cases use the prior range. "
+            f"Other branches may not shorten an S/I end by more than "
+            f"{best_cfg['stochastic_region_dropout'].get('max_end_truncation_mm', float('nan')):g} mm.",
+            "",
+            "| event | real cases | share of branch | length range (mm) | source |",
+            "|---|---:|---:|---|---|",
+        ]
+        for event, s in ep["events"].items():
+            lines.append(f"| {event} | {s['n_real']} | {s['share_within_branch']:.3f} | "
+                         f"{s['length_mm'][0]:.1f}-{s['length_mm'][1]:.1f} | {s['source']} |")
+        lines.append("")
+    lines += [
         "## Objective",
         "",
         "Severity is selected by matching realized synthetic and real approved-vs-autoseg quantiles at P25/P50/P75/P90. Each residual is divided by that real metric's robust spread. Intentional clean samples are excluded from fitting; non-clean samples that make no voxel change are penalized separately.",
@@ -1112,6 +1180,158 @@ def write_report(
     (outdir / "report.md").write_text("\n".join(lines))
 
 
+def _floored_shares(counts: Mapping[str, int], floor: float) -> Dict[str, float]:
+    """Event shares proportional to real counts, each at least ``floor``."""
+    events = list(counts)
+    floored: set = set()
+    while True:
+        free = [e for e in events if e not in floored]
+        rest = 1.0 - floor * len(floored)
+        total = sum(counts[e] for e in free)
+        shares = {e: floor for e in floored}
+        for e in free:
+            shares[e] = rest * counts[e] / total if total > 0 else rest / max(len(free), 1)
+        low = [e for e in free if shares[e] < floor]
+        if not low:
+            return shares
+        floored.update(low)
+
+
+def calibrate_endpoint_from_real(
+    training_cfg: Mapping,
+    real_df: pd.DataFrame,
+    label_paths: Mapping[int, str],
+    ep_cfg: Mapping,
+    seed: int,
+) -> Tuple[Dict, pd.DataFrame, Dict]:
+    """Fit the endpoint_si branch (S/I crop / extension) per direction from real errors.
+
+    Real endpoint errors are the training cases' inferior/superior missing/excess
+    lengths (error-field case summary). A case has an event when that length is at
+    least ``min_event_mm``; shorter endpoint differences stay with the surface branches.
+
+    * Branch weight: the share of training cases with any event, divided by the
+      non-clean probability, so endpoint draws occur as often as real endpoint errors
+      (capped at ``max_branch_share`` of non-clean draws). The other branches keep
+      their relative weights and share the rest.
+    * Event probabilities within the branch: proportional to the real event counts,
+      each at least ``event_floor_share`` so rare directions (extensions, superior
+      crops) are still seen in training.
+    * Length range per event: the uniform [lo, hi] mm whose realized lengths on the
+      training masks best match the real event lengths at the objective quantiles
+      (residuals over the real spread), as for the other families. Realized length is
+      the requested length on the slice grid, capped as the sampler caps it (crop keeps
+      at least 1 - max_fraction_of_length of the extent; extension stops at the crop
+      edge). Events with fewer than ``min_events_for_fit`` real cases use the prior range.
+    """
+    out = copy.deepcopy(dict(training_cfg))
+    srd = out["stochastic_region_dropout"]
+    min_mm = float(ep_cfg.get("min_event_mm", 6.0))
+    floor = float(ep_cfg.get("event_floor_share", 0.10))
+    min_n = int(ep_cfg.get("min_events_for_fit", 3))
+    max_frac = float(ep_cfg.get("max_fraction_of_length", 0.5))
+    quantiles = [float(q) for q in ep_cfg.get("quantiles", [0.25, 0.5, 0.75, 0.9])]
+    priors = ep_cfg.get("prior_length_mm", {})
+    n_draws = int(ep_cfg.get("draws_per_candidate", 4000))
+
+    lengths: Dict[str, np.ndarray] = {}
+    any_event = np.zeros(len(real_df), dtype=bool)
+    for event in ENDPOINT_EVENTS:
+        col = f"{event}_mm"
+        if col not in real_df.columns:
+            raise KeyError(f"error-field case summary has no {col}; rerun the error-field characterization")
+        vals = np.abs(pd.to_numeric(real_df[col], errors="coerce").fillna(0.0).to_numpy(float))
+        hit = vals >= min_mm
+        any_event |= hit
+        lengths[event] = vals[hit]
+    prevalence = float(any_event.mean())
+    if prevalence <= 0:
+        raise RuntimeError(f"No real endpoint error >= {min_mm} mm in training; endpoint_si has nothing to fit")
+
+    clean_p = float(srd.get("clean_probability", 0.2))
+    share = min(prevalence / max(1.0 - clean_p, 1e-6), float(ep_cfg.get("max_branch_share", 0.6)))
+    weights = srd["branch_probabilities"]
+    base_total = sum(float(weights.get(b, 0.0)) for b in BASE_BRANCHES)
+    for b in BASE_BRANCHES:
+        weights[b] = float(weights.get(b, 0.0)) * (1.0 - share)
+    weights["endpoint_si"] = share * base_total
+
+    event_shares = _floored_shares({e: int(len(lengths[e])) for e in ENDPOINT_EVENTS}, floor)
+
+    # Per-mask slice caps and spacing, as the sampler computes them.
+    caps: Dict[str, List[Tuple[int, float]]] = {e: [] for e in ENDPOINT_EVENTS}
+    for path in label_paths.values():
+        ref, arr, spacing = _load_mask_cached(path)
+        low = inferior_is_low_z_from_direction(ref.GetDirection())
+        for event in ENDPOINT_EVENTS:
+            caps[event].append((max_endpoint_slices(arr, event, inferior_is_low_z=low,
+                                                    max_fraction_of_length=max_frac), float(spacing[0])))
+
+    rng = np.random.default_rng(int(seed))
+    rows: List[Dict] = []
+    length_mm: Dict[str, List[float]] = {}
+    summary_events: Dict[str, Dict] = {}
+    for event in ENDPOINT_EVENTS:
+        real = lengths[event]
+        cap_arr = np.asarray([c for c, _ in caps[event]], dtype=float)
+        dz_arr = np.asarray([d for _, d in caps[event]], dtype=float)
+        if len(real) < min_n:
+            lo, hi = [float(v) for v in priors.get(event, [min_mm, 30.0])]
+            length_mm[event] = [lo, hi]
+            summary_events[event] = {"n_real": int(len(real)), "source": "prior", "length_mm": [lo, hi],
+                                     "share_within_branch": event_shares[event]}
+            continue
+        # Common random numbers across candidates: patient draw and uniform position.
+        pick = rng.integers(0, len(cap_arr), size=n_draws)
+        u = rng.random(n_draws)
+        cap_d, dz_d = cap_arr[pick], dz_arr[pick]
+        ok = cap_d > 0
+        real_q = np.quantile(real, quantiles)
+        spread = max(float(np.quantile(real, 0.9) - np.quantile(real, 0.1)), float(np.median(dz_arr)))
+        step = float(np.median(dz_arr))
+        grid = np.arange(min_mm, float(real.max()) * 1.25 + step, step)
+        best = (np.inf, min_mm, min_mm)
+        for i, lo in enumerate(grid):
+            for hi in grid[i + 1:]:
+                req = lo + u * (hi - lo)
+                n = np.minimum(np.maximum(1, np.rint(req / dz_d)), cap_d)
+                realized = (n * dz_d)[ok]
+                if not len(realized):
+                    continue
+                res = (np.quantile(realized, quantiles) - real_q) / spread
+                obj = float(np.sum(res ** 2))
+                if obj < best[0]:
+                    best = (obj, float(lo), float(hi))
+        obj, lo, hi = best
+        req = lo + u * (hi - lo)
+        realized = (np.minimum(np.maximum(1, np.rint(req / dz_d)), cap_d) * dz_d)[ok]
+        syn_q = np.quantile(realized, quantiles) if len(realized) else np.full(len(quantiles), np.nan)
+        for q, rv, sv in zip(quantiles, real_q, syn_q):
+            rows.append({"event": event, "quantile": q, "real_mm": float(rv), "synthetic_mm": float(sv)})
+        length_mm[event] = [lo, hi]
+        summary_events[event] = {"n_real": int(len(real)), "source": "quantile_fit", "length_mm": [lo, hi],
+                                 "objective": obj, "share_within_branch": event_shares[event],
+                                 "masks_with_no_room": int((cap_arr <= 0).sum())}
+
+    srd["endpoint"] = {
+        "event_probabilities": {e: float(event_shares[e]) for e in ENDPOINT_EVENTS},
+        "length_mm": length_mm,
+        "max_fraction_of_length": max_frac,
+    }
+    summary = {
+        "min_event_mm": min_mm,
+        "n_real_cases": int(len(real_df)),
+        "cases_with_event": int(any_event.sum()),
+        "prevalence": prevalence,
+        "branch_share_of_nonclean": float(share),
+        "branch_probabilities": {k: float(v) for k, v in weights.items()},
+        "event_floor_share": floor,
+        "events": summary_events,
+    }
+    out.setdefault("study_metadata", {})["endpoint_calibration"] = summary
+    return out, pd.DataFrame(rows), summary
+
+
 def main() -> None:
     args = parse_args()
     cwd = Path.cwd()
@@ -1174,6 +1394,30 @@ def main() -> None:
     if not available:
         raise RuntimeError("No training patients available after exclusions")
     label_paths = {int(pid): str(labels[pid]) for pid in available}
+
+    # Optional endpoint_si branch (S/I crop / extension), fitted per direction before the
+    # multiplier search, which then runs with it in the mixture. The end-truncation guard
+    # stays on for the other branches, tightened to the endpoint event threshold: end
+    # cuts now belong to endpoint_si alone.
+    ep_cfg = cfg.get("endpoint_corruption") or {}
+    endpoint_summary = None
+    if bool(ep_cfg.get("enabled", False)):
+        initial_cfg, endpoint_df, endpoint_summary = calibrate_endpoint_from_real(
+            initial_cfg, real_df, label_paths, ep_cfg, int(cfg.get("seed", 91)) + 4007)
+        endpoint_df.to_csv(outdir / "endpoint_length_fit.csv", index=False)
+        (outdir / "endpoint_calibration.json").write_text(json.dumps(endpoint_summary, indent=2))
+        srd = initial_cfg["stochastic_region_dropout"]
+        srd["max_end_truncation_mm"] = float(ep_cfg.get("guard_mm", ep_cfg.get("min_event_mm", 6.0)))
+        srd.setdefault("end_truncation_max_redraws", 8)
+        initial_cfg["study_metadata"]["end_truncation_guard"] = {
+            "max_end_truncation_mm": srd["max_end_truncation_mm"],
+            "source": "endpoint_corruption.min_event_mm (endpoint_si models longer end cuts)"}
+        print(f"Endpoint branch: {endpoint_summary['cases_with_event']}/{endpoint_summary['n_real_cases']} "
+              f"training cases have an S/I endpoint error >= {endpoint_summary['min_event_mm']} mm; "
+              f"share of non-clean draws {endpoint_summary['branch_share_of_nonclean']:.3f}")
+        for event, s in endpoint_summary["events"].items():
+            print(f"  {event}: n={s['n_real']} share={s['share_within_branch']:.3f} "
+                  f"length {s['length_mm'][0]:.1f}-{s['length_mm'][1]:.1f} mm ({s['source']})")
 
     # Prevent the optimizer from exploring global signed-distance offsets that
     # cannot possibly change a 1.5-mm binary mask, while still verifying the
@@ -1293,6 +1537,7 @@ def main() -> None:
     calibration_passed, family_validation_rows = family_validity_summary(
         validation_df.to_dict("records") if len(validation_df) else [],
         validity_cfg,
+        active_branches(best_cfg),
     )
     family_validation_df = pd.DataFrame(family_validation_rows)
     family_validation_df.to_csv(outdir / "family_validity_validation.csv", index=False)
