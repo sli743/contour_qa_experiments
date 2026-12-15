@@ -117,6 +117,17 @@ for R in Lung_L Lung_R Heart Liver Esophagus; do ROI=$R bash scripts/dino_shape/
 ```bash
 for R in Heart Lung_L Lung_R; do ROI=$R bash scripts/dino_shape/submit_ct_contour_crossattn.sh; done
 ```
+- **Result (2026-12-15): no gain over C1I1.**
+
+  | | C1I1x vs C1I1 |
+  |---|---|
+  | Lung_L | AP 0.76 vs 0.71 (CI touches 0, 2/3 seeds); clinical-flag AP 0.75 vs 0.70 |
+  | Lung_R | region recall +0.05 (3/3 seeds), but false regions per case +0.14 (0.47 vs 0.33); AP 0.51 vs 0.52 |
+  | Heart | still no signal: ρ −0.13; clinical-flag AP 0.33 vs 0.40 |
+  | Extra lung | still not trimmed |
+
+  - **Attention:** it is not local. The mean distance on boundary tokens equals the uniform value (Lung_L 6.79 vs 6.78 tokens, Heart 5.28 vs 5.31), with under 3% of attention in the 3×3×3 neighbourhood, and gamma stays about 0.01–0.02.
+  - **Reading:** the CT is used as a global summary, so in practice the model behaves like the gate. A local window or distance bias would be the next variant, but only a small gain is expected.
 
 To refit an already prepared ROI (before training):
 ```bash
