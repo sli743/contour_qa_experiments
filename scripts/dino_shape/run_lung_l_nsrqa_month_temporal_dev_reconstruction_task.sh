@@ -26,7 +26,9 @@ fi
 
 cd "${PROJECT_ROOT}"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
-MANIFEST="${STUDY_ROOT}/experiment_manifest.csv"
+# MANIFEST / ARM_NAME / GROUP / CENTER_METHOD overrides: generic ROIs and per-seed manifests
+# (scripts/dino_shape/submit_nsrqa_trainmonth_eval.sh).
+MANIFEST="${MANIFEST:-${STUDY_ROOT}/experiment_manifest.csv}"
 [[ -s "${MANIFEST}" ]] || { echo "Missing ${MANIFEST}" >&2; exit 2; }
 
 manifest_fields() {
@@ -50,7 +52,8 @@ if [[ "${TASK}" == "prepare" ]]; then
   python -m evaluation.actual_autoseg.preprocess_actual_autoseg \
     --config "${REFERENCE_CONFIG}" \
     --roi "${ROI}" \
-    --group lungs_chest \
+    --group "${GROUP:-lungs_chest}" \
+    --center-method "${CENTER_METHOD:-foreground_centroid}" \
     --raw-data-root "${RAW_DATA_ROOT}" \
     --output-root "${DEV_INPUT_ROOT}" \
     --mode "${MODE}" \
@@ -74,7 +77,7 @@ PY
 fi
 
 readarray -t FIELDS < <(manifest_fields "${TASK}")
-ARM="${FIELDS[0]}"
+ARM="${ARM_NAME:-${FIELDS[0]}}"
 SEED="${FIELDS[1]}"
 CONFIG="${FIELDS[2]}"
 CHECKPOINT="${FIELDS[3]}"

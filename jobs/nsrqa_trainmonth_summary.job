@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=nsrqa_dev_sum
+#SBATCH --partition=hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=06:00:00
+set -euo pipefail
+# Training-month diagnostic, step 3 (scripts/dino_shape/submit_nsrqa_trainmonth_eval.sh):
+# floor-corrected scores per seed and split from EVAL_ROOT=<CT study>/evaluations_dev,
+# then the clinical-flag summary (analysis.trainmonth_ood_summary).
+# Needs ROI, EVAL_ROOT, ARMS_LIST, SEEDS, DEPTHS, MIN_COMPONENT_ML, TRUTH_T, CLINICAL_CSV.
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+read -r -a ARMS <<< "${ARMS_LIST}"
+OUT="${EVAL_ROOT}/trainmonth_ood"
+
+for S in ${SEEDS}; do
+  for SPLIT in training1 validation1; do
+    python -m analysis.score_nsrqa_floor_corrected \
+      --eval-root "${EVAL_ROOT}" --arms "${ARMS[@]}" --reference-arm contour_only_no_corruption \
+      --seed "${S}" --roi "${ROI}" --split "${SPLIT}" \
+      --depth-thresholds "${DEPTHS}" --min-component-ml "${MIN_COMPONENT_ML}" \
+      --output-dir "${OUT}/scores/seed${S}_${SPLIT}"
+  done
+done
+
+python -m analysis.trainmonth_ood_summary \
+  --scores-root "${OUT}/scores" --roi "${ROI}" --arms "${ARMS[@]}" --seeds ${SEEDS} \
+  --depth "${TRUTH_T}" --clinical-csv "${CLINICAL_CSV}" --output-dir "${OUT}"
