@@ -197,6 +197,22 @@ To score the trained studies against the clinical MAD-based OOD definition inste
 2. Month-3 OOD flags.
 3. Ranking of the flagged cases by each study's deep-change score: AP, precision/recall@k, and C1I1−C0I0 with a paired bootstrap.
 
+## PatchCore baseline (`analysis/patchcore_ct_contour.py`, 2026-12-15)
+
+A no-training baseline that runs on an already trained CT + contour study. It uses the same frozen 3DINO, the same Month-3 crops and the same depth-matched truth.
+- **Memory bank:** CT and contour token features (24 mm tokens) of the approved training1 contours. Only tokens within 2 tokens of the contour and inside the scan FOV are kept.
+- **Two scores per token:**
+  - `PC`: joint PatchCore, the nearest-neighbour distance of the concatenated [CT; contour] feature.
+  - `PCc`: CT-conditioned. Take the 10 bank tokens with the most similar CT, then score the query contour's distance to the closest of their contours. It asks "is this contour unusual given this CT?", so unusual CT alone does not score.
+- **Token threshold:** the P99 of the approved validation1 tokens. These are held out from the bank, and no Month-3 data is used.
+- **Patient score:** anomaly mass, the sum of the excess over the threshold.
+- **Regions:** connected anomalous tokens. A true region counts as detected when ≥ `detect_frac` of its deep core lies in anomalous tokens. A model region counts as correct if it touches true error, which is looser than the trained arms' rule because a token is 24 mm.
+- **Compared with:** C1I1 and C0I0 from the study's `region_detection/seed<S>/per_case.csv`, scored with the same functions, plus clinical-flag AP. PatchCore minus C1I1 uses a paired bootstrap.
+```bash
+ROI=Lung_L STUDY=/scratch/shaohan/contour_QA/lung_l_ct_contour_nsrqa_v1 bash scripts/dino_shape/submit_patchcore.sh
+```
+Output: `<study>/evaluations_floor_corrected/patchcore/` (`report.md`, `summary.csv`, `effects.csv`, `per_case.csv`, `regions.csv`, per-case token score maps).
+
 ## Truth settings by anatomy profile (`analysis/make_roi_pipeline_configs.py`)
 
 | Profile | Truth / score depth | Region core | Positive patient | Min component | Score depth grid |
