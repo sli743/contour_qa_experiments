@@ -11,8 +11,8 @@ Two questions per arm, seed-mean per patient:
   flagged   qa_change_deep<depth>_ml on the real autoseg (the pipeline's score at the
             truth depth) and its rank: would the case have been flagged?
 
-Groups: positives = AC / AV / MI flags (autoseg contour error, anatomical variation,
-metal implant); H (human editing error) and I (image issue) are reported apart;
+Groups: positives = AC / AV / MI / I flags (autoseg contour error, anatomical variation,
+metal implant, image issue); H (human editing error: the approved contour is the wrong one) is reported apart;
 unflagged = the rest. AP of the deep change for the positives, chance = their share.
 Not a held-out result: the approved contours of these patients were training data
 (validation1 only steered checkpoint selection).
@@ -29,7 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-POSITIVE = {"AC", "AV", "MI"}
+# I (image issue, e.g. duplicated inferior slices) is abnormal input and counts as positive.
+POSITIVE = {"AC", "AV", "MI", "I"}
 SHORT = {"contour_only_no_corruption": "C0I0", "ct_contour_corruption": "C1I1",
          "ct_contour_corruption_crossattn": "C1I1x"}
 
@@ -59,7 +60,7 @@ def group_of(domain) -> str:
         return "unflagged"
     parts = set(domain.split("+"))
     if parts & POSITIVE:
-        return "positive (AC/AV/MI)"
+        return "positive (AC/AV/MI/I)"
     if "H" in parts:
         return "H"
     if "I" in parts:
@@ -117,12 +118,12 @@ def main() -> None:
     lines.append("Not held out: these approved contours were training data. Seed mean over "
                  f"{', '.join(args.seeds)}. Deep change at {use:g} mm on the real autoseg; "
                  "clean-recon 1-Dice = reconstruction error of the clean approved contour "
-                 "(high = shape not learned). Positives = AC/AV/MI flags; H and I apart.\n")
+                 "(high = shape not learned). Positives = AC/AV/MI/I flags; H apart.\n")
     for arm in args.arms:
         d = per[per["arm"] == arm].copy()
         if d.empty:
             continue
-        pos = (d["group"] == "positive (AC/AV/MI)").to_numpy()
+        pos = (d["group"] == "positive (AC/AV/MI/I)").to_numpy()
         apv = average_precision(d["deep_change_ml"].to_numpy(float), pos)
         n = len(d)
         name = SHORT.get(arm, arm)
