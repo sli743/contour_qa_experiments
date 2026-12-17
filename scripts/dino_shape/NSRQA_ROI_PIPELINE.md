@@ -185,6 +185,22 @@ REFIT=1 STAGE=prep ROI=Esophagus bash scripts/dino_shape/submit_nsrqa_roi_pipeli
 
 Then pooled region detection, with and without `EXCLUDE`, writes `region_detection{,_assessable}`.
 
+`ablate` (GPU, 2026-12-16; `scripts/dino_shape/submit_nsrqa_complete_ablation.sh`) completes the corruption × CT 2×2 on a study that `train` ran with the core design:
+- **Why:** the first Lung_L / Lung_R ablation (`*_ct_contour_nsrqa_v1`) used the older corruption fits. The v3 studies have only C1I1 and C0I0, and Lung_R's C0I0 clinical-flag AP moved 0.55 → 0.42 with retraining alone, so the 2×2 needs redoing with the v3 corruption.
+- **What it trains:** only the missing arms, from the configs the core prepare already wrote (same fitted corruption, same seeds):
+  - C1I0 (`nsrqa_corruption`, contour study);
+  - C0I1 (`ct_contour_no_corruption`) plus its CT-absent evaluation;
+  - ct_only (`ct_only_segmenter`).
+
+  C1I1 and C0I0 are reused unchanged. Arms that already have a checkpoint or evaluation are skipped, so a rerun picks up only what failed.
+- **Scoring:** per seed, the postprocess runs with `DESIGN=full`, giving `seed<S>_ablation`. The core `seed<S>` and `seed<S>_depth_sweep` are first copied to `*_core`, because the full rerun rewrites them (the C1I1 and C0I0 numbers do not change).
+- **Outputs:** five-arm region detection goes to `region_detection_full`, leaving the core `region_detection` untouched. Seed pooling goes to `ablation_seeds`.
+```bash
+DRY_RUN=1 STAGE=ablate ROI=Lung_L VERSION=v3 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh   # plan only
+STAGE=ablate ROI=Lung_L VERSION=v3 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+STAGE=ablate ROI=Lung_R VERSION=v3 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+```
+
 To see what a model changes on chosen cases (false alarms, missed errors), use `jobs/export_change_overlays.job` (`analysis/export_change_overlays.py`). It writes:
 - PNG overlays;
 - NIfTIs for 3D Slicer / ITK-SNAP;

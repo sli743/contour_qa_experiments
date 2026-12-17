@@ -23,6 +23,12 @@ set -euo pipefail
 #     C1I1 + C0I0 (+ ct_only with WITH_CT_ONLY=1) x seeds, Month3 / approved / CT-absent
 #     evals, per-seed scoring, then pooled region detection -> <roi>_ct_contour_nsrqa_v1
 #
+#   STAGE=ablate ROI=Lung_L VERSION=v3 bash scripts/dino_shape/submit_nsrqa_roi_pipeline.sh
+#     completes the corruption x CT 2x2 on a trained core study: trains only the missing
+#     C1I0 / C0I1 / ct_only from the study's existing configs (C1I1, C0I0 reused), rescoring,
+#     region_detection_full and ablation_seeds (scripts/dino_shape/submit_nsrqa_complete_ablation.sh).
+#     Pass the same EXCLUDE as train; DRY_RUN=1 prints the plan only.
+#
 # Options: SEEDS ("91 92 93"), WITH_CT_ONLY (0), EXCLUDE (patient ids, after inspection),
 # ARRAY_LIMIT, DESIGN=full for the whole 2x2 instead of the core pair, VERSION (v1),
 # GLOBAL_OFFSET_MAX_MM (opt-in hand cap on the fitted global offset), GLOBAL_OFFSET_RULE=1 (opt-in
@@ -33,7 +39,7 @@ set -euo pipefail
 #   VERSION=v2 STAGE=prep ROI=Heart ...  -> *_v3method_v2 fit, *_family_validated_v2, *_ct_contour_nsrqa_v2
 
 PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
-STAGE="${STAGE:?set STAGE=prep or STAGE=train}"
+STAGE="${STAGE:?set STAGE=prep, train or ablate}"
 ROI="${ROI:?set ROI, e.g. Heart}"
 ROI_LC="${ROI,,}"
 SCRATCH="${SCRATCH:-/scratch/shaohan/contour_QA}"
@@ -57,7 +63,7 @@ jobid() { printf '%s' "$1" | cut -d';' -f1; }
 # direction) to the fit; use it with a new VERSION. The train stage only reads the
 # settings (--print-only) and never rewrites the fit config.
 EP_FLAG=(); [[ "${ENDPOINT_CORRUPTION:-0}" == "1" ]] && EP_FLAG=(--endpoint-corruption)
-PRINT_FLAG=(); [[ "${STAGE}" == "train" ]] && PRINT_FLAG=(--print-only)
+PRINT_FLAG=(); [[ "${STAGE}" == "train" || "${STAGE}" == "ablate" ]] && PRINT_FLAG=(--print-only)
 # GROUP PROFILE START_CONFIG DATA_STUDY CENTER_METHOD EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR ENDPOINT TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
 CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
 eval "${CFG_VARS}"
@@ -124,7 +130,7 @@ EOF
   exit 0
 fi
 
-[[ "${STAGE}" == "train" ]] || { echo "STAGE must be prep or train" >&2; exit 2; }
+[[ "${STAGE}" == "train" || "${STAGE}" == "ablate" ]] || { echo "STAGE must be prep, train or ablate" >&2; exit 2; }
 [[ -s "${V3_STUDY}/experiment_metadata.json" ]] || { echo "Run STAGE=prep first (${V3_STUDY} not prepared)" >&2; exit 2; }
 python - "${V3_STUDY}/experiment_metadata.json" "${ROI}" <<'PY'
 import json, sys, yaml
@@ -133,6 +139,16 @@ roi = (yaml.safe_load(open(m["source_calibrated_config"])).get("data") or {}).ge
 if roi not in (None, sys.argv[2]):
     sys.exit(f"ERROR: corruption config {m['source_calibrated_config']} is for {roi}, not {sys.argv[2]}")
 PY
+
+if [[ "${STAGE}" == "ablate" ]]; then
+  [[ -d "${CT_STUDY}/models/ct_contour_corruption" ]] || { echo "Run STAGE=train first (${CT_STUDY} has no C1I1)" >&2; exit 2; }
+  ROI="${ROI}" V3_STUDY="${V3_STUDY}" STUDY_ROOT="${CT_STUDY}" SEEDS="${SEEDS:-91 92 93}" \
+  EXCLUDE="${EXCLUDE:-}" DEPTHS="${DEPTHS}" MIN_COMPONENT_ML="${MIN_COMPONENT_ML}" JOB_TAG="${TAG}" \
+  ARRAY_LIMIT="${ARRAY_LIMIT:-}" DRY_RUN="${DRY_RUN:-0}" \
+  REGION_ARGS="--t ${TRUTH_T} --min-region-ml ${MIN_REGION_ML} --positive-ml ${POSITIVE_ML} --min-component-ml ${MIN_COMPONENT_ML}" \
+    bash scripts/dino_shape/submit_nsrqa_complete_ablation.sh
+  exit 0
+fi
 
 ROI="${ROI}" V3_STUDY="${V3_STUDY}" STUDY_ROOT="${CT_STUDY}" SEEDS="${SEEDS:-91 92 93}" \
 DESIGN="${DESIGN:-core}" WITH_CT_ONLY="${WITH_CT_ONLY:-0}" REGIONS=1 EXCLUDE="${EXCLUDE:-}" \
