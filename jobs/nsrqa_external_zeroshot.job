@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=nsrqa_zeroshot
+#SBATCH --partition=hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=12:00:00
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=shaohan@wustl.edu
+set -euo pipefail
+# Zero-shot NSR-QA on external data (LCTSC by default): the site-trained C1I1 and C0I0
+# models of one ROI, unchanged, on every external patient. Crops, eval, floor-corrected
+# scoring and pooled region detection as in the site pipeline; truth = external approved.
+# Submit through scripts/dino_shape/submit_nsrqa_external_zeroshot.sh (one job per ROI).
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+ROI="${ROI:?set ROI}"
+ROI_LC="${ROI,,}"
+VERSION="${VERSION:-v3}"
+SEEDS="${SEEDS:-91 92 93}"
+SCRATCH="${SCRATCH:-/scratch/shaohan/contour_QA}"
+EXT_NAME="${EXT_NAME:-lctsc}"
+EXT_ROOT="${EXT_ROOT:-/scratch/shaohan/external/lctsc}"
+SPLIT_YAML="${SPLIT_YAML:-${EXT_ROOT}/split_all_test.yaml}"
+CT_STUDY="${CT_STUDY:-${SCRATCH}/${ROI_LC}_ct_contour_nsrqa_${VERSION}}"
+CONTOUR_STUDY="${CONTOUR_STUDY:-${SCRATCH}/${ROI_LC}_nsrqa_month_temporal_family_validated_${VERSION}}"
+STUDY_ROOT="${STUDY_ROOT:-${SCRATCH}/${EXT_NAME}_${ROI_LC}_zeroshot_${VERSION}}"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+mkdir -p "${STUDY_ROOT}/logs"
+
+# ROI settings (crop group, centre method, truth depth, region sizes) exactly as trained.
+eval "$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --print-only)"
+echo "${ROI} ${VERSION}: group ${GROUP}, centre ${CENTER_METHOD}, truth ${TRUTH_T} mm, positive >= ${POSITIVE_ML} mL"
+
+eval "$(python -m analysis.external_zeroshot_setup --roi "${ROI}" --ct-study "${CT_STUDY}" \
+  --contour-study "${CONTOUR_STUDY}" --ext-root "${EXT_ROOT}" --split-yaml "${SPLIT_YAML}" \
+  --study-root "${STUDY_ROOT}" --seeds ${SEEDS})"
+echo "${ROI}: $(tr ',' '\n' <<< "${PATIENT_IDS}" | wc -l) external patients; crop grid from ${TEMPLATE}"
+
+FIRST_SEED="${SEEDS%% *}"
+if [[ ! -s "${STUDY_ROOT}/actual_autoseg_preprocessed/manifests/${ROI}_preprocess_manifest.csv" ]]; then
+  python -m evaluation.actual_autoseg.preprocess_actual_autoseg \
+    --config "${STUDY_ROOT}/configs/ct_contour_corruption_seed${FIRST_SEED}.yaml" \
+    --roi "${ROI}" --group "${GROUP}" --raw-data-root "${EXT_ROOT}" \
+    --output-root "${STUDY_ROOT}/actual_autoseg_preprocessed" \
+    --mode autoseg_centered --center-method "${CENTER_METHOD}" --splits testing1 \
+    --patient-ids "${PATIENT_IDS}" --template-label "${TEMPLATE}"
+fi
+
+EVAL_TASK=scripts/dino_shape/run_lung_l_nsrqa_corruption_ablation_eval_task.sh
+for SEED in ${SEEDS}; do
+  export STUDY_ROOT ROI MANIFEST="${STUDY_ROOT}/experiment_manifest_seed${SEED}.csv"
+  IMAGE_MODE=present bash "${EVAL_TASK}" 0   # C1I1
+  IMAGE_MODE=absent  bash "${EVAL_TASK}" 0   # C1I1, CT switched off
+  IMAGE_MODE=present bash "${EVAL_TASK}" 1   # C0I0
+  python -m analysis.score_nsrqa_floor_corrected \
+    --eval-root "${STUDY_ROOT}/evaluations" \
+    --arms ct_contour_corruption ct_contour_corruption_ct_absent contour_only_no_corruption \
+    --reference-arm contour_only_no_corruption --seed "${SEED}" --roi "${ROI}" \
+    --depth-thresholds "${DEPTHS}" --min-component-ml "${MIN_COMPONENT_ML}" \
+    --output-dir "${STUDY_ROOT}/evaluations_floor_corrected/seed${SEED}"
+done
+
+# shellcheck disable=SC2086
+python -m analysis.region_detection_ct --eval-root "${STUDY_ROOT}/evaluations" \
+  --seeds ${SEEDS} --roi "${ROI}" --arms C0I0 C1I1 --workers "${SLURM_CPUS_PER_TASK:-4}" \
+  --t "${TRUTH_T}" --min-region-ml "${MIN_REGION_ML}" --positive-ml "${POSITIVE_ML}" \
+  --min-component-ml "${MIN_COMPONENT_ML}" \
+  --output-dir "${STUDY_ROOT}/evaluations_floor_corrected/region_detection"
+echo "Done: ${STUDY_ROOT}/evaluations_floor_corrected/region_detection"

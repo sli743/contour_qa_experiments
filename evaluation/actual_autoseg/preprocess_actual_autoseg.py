@@ -377,6 +377,13 @@ def main() -> None:
     )
     p.add_argument("--center-method", choices=["foreground_centroid", "bbox_midpoint"], default="foreground_centroid", help="Localization center for autoseg_centered mode; default preserves the original study")
     p.add_argument("--splits", nargs="+", choices=["training1", "validation1", "testing1"], default=["training1", "validation1", "testing1"])
+    p.add_argument("--patient-ids", default="",
+                   help="External data (no preprocessed approved labels for these patients): comma-separated ids "
+                        "under --raw-data-root, all written to the single split in --splits. The crop grid "
+                        "(size, spacing, direction) comes from --template-label; autoseg_centered mode only")
+    p.add_argument("--template-label", default="",
+                   help="With --patient-ids: one preprocessed label of this ROI from the trained study "
+                        "(default: the first file of the config's test_label_dir); only its geometry is used")
     args = p.parse_args()
 
     config_path = Path(args.config).expanduser().resolve()
@@ -390,14 +397,31 @@ def main() -> None:
     else:
         modes = [args.mode]
 
+    external_pids = [s.strip() for s in args.patient_ids.split(",") if s.strip()]
+    if external_pids:
+        if len(args.splits) != 1 or modes != ["autoseg_centered"]:
+            raise SystemExit("--patient-ids needs exactly one --splits value and --mode autoseg_centered")
+        template = Path(args.template_label) if args.template_label else None
+        if template is None:
+            found = sorted(split_label_dir(cf, "testing1").glob("*.nii.gz"))
+            if not found:
+                raise SystemExit("no template label: pass --template-label")
+            template = found[0]
+        template = template.expanduser().resolve()
+        print(f"[{args.roi}] external cohort: {len(external_pids)} patients, crop grid from {template}")
+
     rows: List[Dict] = []
     for split in args.splits:
-        label_dir = split_label_dir(cf, split)
-        files = sorted(label_dir.glob("*.nii.gz"))
-        if not files:
-            raise RuntimeError(f"No approved preprocessed labels found for {args.roi} {split}: {label_dir}")
-        for approved_preprocessed in files:
-            pid = extract_patient_id(approved_preprocessed)
+        if external_pids:
+            # Same template file for every patient: only its geometry is read.
+            cases = [(pid, template) for pid in external_pids]
+        else:
+            label_dir = split_label_dir(cf, split)
+            files = sorted(label_dir.glob("*.nii.gz"))
+            if not files:
+                raise RuntimeError(f"No approved preprocessed labels found for {args.roi} {split}: {label_dir}")
+            cases = [(extract_patient_id(f), f) for f in files]
+        for pid, approved_preprocessed in cases:
             for mode in modes:
                 row = process_case(
                     pid=pid,
