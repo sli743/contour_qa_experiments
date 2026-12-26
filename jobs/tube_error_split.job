@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=tube_split
+#SBATCH --partition=hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=06:00:00
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=shaohan@wustl.edu
+set -euo pipefail
+# End extent vs cross-section split of tube errors (analysis.tube_error_split) on the
+# existing C0I0 / C1I1 outputs: site Month-3 studies and the LCTSC zero-shot studies.
+# CPU only, no retraining. Each entry of STUDIES is ROI:study-dir-name under SCRATCH;
+# results go to <study>/evaluations_floor_corrected/tube_error_split.
+#
+# sbatch -p hugo --account=geoffrey_hugo jobs/tube_error_split.job
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+SCRATCH="${SCRATCH:-/scratch/shaohan/contour_QA}"
+SEEDS="${SEEDS:-91 92 93}"
+STUDIES="${STUDIES:-SpinalCord:spinalcord_ct_contour_nsrqa_v3 SpinalCord:spinalcord_ct_contour_nsrqa_v4 Esophagus:esophagus_ct_contour_nsrqa_v3 SpinalCord:lctsc_spinalcord_zeroshot_v3 SpinalCord:lctsc_spinalcord_zeroshot_v4 Esophagus:lctsc_esophagus_zeroshot_v3}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"   # e.g. "--rel-frac 0.3 --reuse-cache"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+
+for entry in ${STUDIES}; do
+  ROI="${entry%%:*}"
+  STUDY_ROOT="${SCRATCH}/${entry#*:}"
+  if [[ ! -d "${STUDY_ROOT}/evaluations" ]]; then
+    echo "skip ${STUDY_ROOT}: no evaluations"
+    continue
+  fi
+  # Depth threshold and component size exactly as the ROI's QA score.
+  eval "$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --print-only)"
+  echo "=== ${ROI} ${STUDY_ROOT} (t ${TRUTH_T} mm)"
+  # shellcheck disable=SC2086
+  python -m analysis.tube_error_split --eval-root "${STUDY_ROOT}/evaluations" --roi "${ROI}" \
+    --seeds ${SEEDS} --arms C0I0 C1I1 --t "${TRUTH_T}" --min-component-ml "${MIN_COMPONENT_ML}" \
+    --workers "${SLURM_CPUS_PER_TASK:-4}" ${EXTRA_ARGS} \
+    --output-dir "${STUDY_ROOT}/evaluations_floor_corrected/tube_error_split"
+done
+echo "Done"
