@@ -4,7 +4,7 @@ Data root (raw layout, as written by analysis.external_lctsc and used by the sit
     <root>/images/patient{pid}_image.nii.gz
     <root>/labels-approved/patient{pid}_{ROI}_approved.nii.gz
     <root>/labels-autoseg/patient{pid}_{ROI}_autoseg.nii.gz
-    <root>/lctsc_id_key.csv            (optional: pid -> original case id, shown in the list)
+    <root>/*_id_key.csv                (optional: pid -> original case id, shown in the list)
 
 Results folder (optional): a folder holding NSR-QA studies, e.g. D:\\aiqa\\contour_QA. Any
 sub-folder with evaluations/ct_contour_corruption/ is offered (zero-shot studies
@@ -447,11 +447,12 @@ class NSRQACaseViewerLogic(ScriptedLoadableModuleLogic):
         return sorted(pids, key=self._key)
 
     def caseNames(self, root):
-        key = root / "lctsc_id_key.csv"
-        if not key.is_file():
-            return {}
-        with key.open(newline="", encoding="utf-8") as f:
-            return {r["pid"]: r.get("lctsc_id", "") for r in csv.DictReader(f)}
+        names = {}
+        for key in sorted(root.glob("*_id_key.csv")):
+            with key.open(newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    names[r["pid"]] = r.get("source_id") or r.get("lctsc_id", "")
+        return names
 
     def rois(self, root, pid):
         found = set()

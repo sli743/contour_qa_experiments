@@ -1,27 +1,32 @@
-"""LCTSC (AAPM 2017 thoracic auto-segmentation challenge, TCIA) as an external NSR-QA test set.
+"""Public TCIA thorax collections as external NSR-QA test sets (--dataset).
+
+  lctsc            LCTSC (AAPM 2017 challenge), 60 patients, RTOG 1106-edited contours. pids 1001..
+  nsclc_radiomics  NSCLC-Radiomics (Maastro "Lung1"), 422 patients, clinical RT contours. pids 2001..
 
 Writes the raw layout the NSR-QA pipeline already reads, in its own root:
 
   <root>/images/patient{pid}_image.nii.gz
-  <root>/labels-approved/patient{pid}_{ROI}_approved.nii.gz   (LCTSC RTSTRUCT, RTOG 1106 edited)
+  <root>/labels-approved/patient{pid}_{ROI}_approved.nii.gz   (the collection's RTSTRUCT)
   <root>/labels-autoseg/patient{pid}_{ROI}_autoseg.nii.gz     (TotalSegmentator)
-  <root>/lctsc_id_key.csv                                     (pid <-> LCTSC patient ID, split, site)
-  <root>/split_all_test.yaml, <root>/split_challenge.yaml     (month-style split files)
+  <root>/<dataset>_id_key.csv                                 (pid <-> collection patient ID, split, site)
+  <root>/split_all_test.yaml (+ split_challenge.yaml for LCTSC) (month-style split files)
 
-ROIs: Lung_L, Lung_R, Heart, Esophagus, SpinalCord. TotalSegmentator also writes
-landmarks for analysis.superior_end_convention (Trachea, A_Aorta, V_VenaCava_S) as autoseg.
-pids are 1001.. (sorted LCTSC IDs) so they never collide with site IDs.
+ROIs: Lung_L, Lung_R, Heart, Esophagus, SpinalCord (whichever the RTSTRUCT has; unmapped
+names are listed in convert_log.csv). TotalSegmentator also writes landmarks for
+analysis.superior_end_convention (Trachea, A_Aorta, V_VenaCava_S) as autoseg.
+pids are offset per dataset so they never collide with site IDs or each other.
 
 Steps (each skips work already done):
   download  NBIA REST API, public collection, no login. Needs internet: run on a login node.
+            Only CT and RTSTRUCT series are fetched.
   convert   CT series -> NIfTI (LPS), RTSTRUCT contours -> masks on the CT grid.
   autoseg   TotalSegmentator (GPU), lobes merged into Lung_L / Lung_R.
-  splits    split yaml files + ID key.
+  splits    split yaml files.
 
-  python -m analysis.external_lctsc download --root /scratch/shaohan/external/lctsc
-  python -m analysis.external_lctsc convert  --root /scratch/shaohan/external/lctsc
-  python -m analysis.external_lctsc autoseg  --root /scratch/shaohan/external/lctsc
-  python -m analysis.external_lctsc splits   --root /scratch/shaohan/external/lctsc
+  python -m analysis.external_lctsc download --dataset nsclc_radiomics --root /scratch/shaohan/external/nsclc
+  python -m analysis.external_lctsc convert  --dataset nsclc_radiomics --root /scratch/shaohan/external/nsclc
+  python -m analysis.external_lctsc autoseg  --dataset nsclc_radiomics --root /scratch/shaohan/external/nsclc
+  python -m analysis.external_lctsc splits   --dataset nsclc_radiomics --root /scratch/shaohan/external/nsclc
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -41,15 +47,19 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 NBIA = "https://services.cancerimagingarchive.net/nbia-api/services/v1"
-COLLECTION = "LCTSC"
+DATASETS = {
+    "lctsc": {"collection": "LCTSC", "key": "lctsc_id_key.csv", "pid0": 1001, "modalities": None},
+    "nsclc_radiomics": {"collection": "NSCLC-Radiomics", "key": "nsclc_radiomics_id_key.csv", "pid0": 2001,
+                        "modalities": {"CT", "RTSTRUCT"}},
+}
 ROIS = ("Lung_L", "Lung_R", "Heart", "Esophagus", "SpinalCord")
-# normalised RTSTRUCT name -> ROI
+# normalised RTSTRUCT name -> ROI (None = known, deliberately skipped)
 ALIASES = {
-    "lungl": "Lung_L", "leftlung": "Lung_L", "lunglt": "Lung_L", "lungleft": "Lung_L",
-    "lungr": "Lung_R", "rightlung": "Lung_R", "lungrt": "Lung_R", "lungright": "Lung_R",
+    "lungl": "Lung_L", "leftlung": "Lung_L", "lunglt": "Lung_L", "lungleft": "Lung_L", "lungsleft": "Lung_L",
+    "lungr": "Lung_R", "rightlung": "Lung_R", "lungrt": "Lung_R", "lungright": "Lung_R", "lungsright": "Lung_R",
     "heart": "Heart",
-    "esophagus": "Esophagus", "oesophagus": "Esophagus",
-    "spinalcord": "SpinalCord", "cord": "SpinalCord", "spinalcanal": None,
+    "esophagus": "Esophagus", "oesophagus": "Esophagus", "esophag": "Esophagus",
+    "spinalcord": "SpinalCord", "cord": "SpinalCord", "myelum": "SpinalCord", "spinalcanal": None,
 }
 # TotalSegmentator (v2, task "total") class -> ROI; lobes are merged.
 TS_MAP = {
@@ -74,11 +84,14 @@ def get_json(url: str):
 
 
 # ---------------------------------------------------------------- download
-def cmd_download(root: Path) -> None:
+def cmd_download(root: Path, ds: dict) -> None:
     dcm = root / "dicom"
     dcm.mkdir(parents=True, exist_ok=True)
-    series = get_json(f"{NBIA}/getSeries?Collection={COLLECTION}")
-    print(f"{len(series)} series in {COLLECTION}")
+    coll = ds["collection"]
+    series = get_json(f"{NBIA}/getSeries?Collection={urllib.parse.quote(coll)}")
+    if ds["modalities"]:
+        series = [s for s in series if s.get("Modality") in ds["modalities"]]
+    print(f"{len(series)} series in {coll}" + (f" ({'/'.join(sorted(ds['modalities']))} only)" if ds["modalities"] else ""))
     for i, s in enumerate(sorted(series, key=lambda x: (x["PatientID"], x["Modality"])), 1):
         uid, pid, mod = s["SeriesInstanceUID"], s["PatientID"], s["Modality"]
         dest = dcm / pid / f"{mod}_{uid}"
@@ -149,28 +162,42 @@ def write_mask(arr: np.ndarray, ct, path: Path) -> None:
     sitk.WriteImage(img, str(path), True)
 
 
-def id_key(root: Path) -> List[Dict[str, str]]:
+def id_key(root: Path, ds: dict) -> List[Dict[str, str]]:
+    """pid per collection patient. LCTSC: sorted order (kept as first released). Others: the
+    trailing number of the patient ID (e.g. LUNG1-001 -> pid0 + 0), stable if a download is partial."""
     ids = sorted(p.name for p in (root / "dicom").iterdir() if p.is_dir())
     rows = []
     for i, lid in enumerate(ids):
-        m = re.search(r"(Train|Test)-S(\d)-(\d+)", lid)
-        part, site, num = (m.group(1), m.group(2), int(m.group(3))) if m else ("?", "?", 0)
-        split = "train" if part == "Train" else ("test_offsite" if num < 200 else "test_live")
-        rows.append({"pid": str(1001 + i), "lctsc_id": lid, "split": split, "site": f"S{site}"})
+        if ds["collection"] == "LCTSC":
+            m = re.search(r"(Train|Test)-S(\d)-(\d+)", lid)
+            part, site, num = (m.group(1), m.group(2), int(m.group(3))) if m else ("?", "?", 0)
+            split = "train" if part == "Train" else ("test_offsite" if num < 200 else "test_live")
+            rows.append({"pid": str(ds["pid0"] + i), "lctsc_id": lid, "split": split, "site": f"S{site}"})
+        else:
+            m = re.search(r"(\d+)$", lid)
+            if not m:
+                print(f"skip {lid}: no trailing number in the patient ID")
+                continue
+            rows.append({"pid": str(ds["pid0"] - 1 + int(m.group(1))), "source_id": lid, "split": "test",
+                         "site": ds["collection"]})
     return rows
 
 
-def cmd_convert(root: Path) -> None:
+def source_id(row: Dict[str, str]) -> str:
+    return row.get("source_id") or row.get("lctsc_id", "")
+
+
+def cmd_convert(root: Path, ds: dict) -> None:
     import pydicom
     import SimpleITK as sitk
-    key = id_key(root)
+    key = id_key(root, ds)
     log = []
     for row in key:
-        pid, lid = row["pid"], row["lctsc_id"]
+        pid, lid = row["pid"], source_id(row)
         ct_out = root / "images" / f"patient{pid}_image.nii.gz"
         pdir = root / "dicom" / lid
         rs_files = [f for d in pdir.glob("RTSTRUCT_*") for f in d.rglob("*.dcm")]
-        rec = {"pid": pid, "lctsc_id": lid, "status": "ok", "rois": "", "unmapped": ""}
+        rec = {"pid": pid, "source_id": lid, "status": "ok", "rois": "", "unmapped": ""}
         rs = pydicom.dcmread(str(rs_files[0])) if rs_files else None
         ref_uid = None
         if rs is not None:
@@ -205,7 +232,7 @@ def cmd_convert(root: Path) -> None:
         log.append(rec)
         print(f"{pid} {lid}: {rec['rois']}" + (f" (unmapped: {rec['unmapped']})" if unmapped else ""), flush=True)
     write_csv(root / "convert_log.csv", log)
-    write_csv(root / "lctsc_id_key.csv", key)
+    write_csv(root / ds["key"], key)
 
 
 # ---------------------------------------------------------------- autoseg
@@ -226,9 +253,14 @@ def cmd_autoseg(root: Path, device: str, fast: bool) -> None:
             cmd = [exe, "-i", str(ct_path), "-o", str(work), "--roi_subset", *classes, "--device", device]
             if fast:
                 cmd.append("--fast")
-            subprocess.run(cmd, check=True)
+            try:
+                subprocess.run(cmd, check=True)
+            except subprocess.CalledProcessError as e:
+                print(f"{pid}: TotalSegmentator failed ({e.returncode}); skipped", flush=True)
+                log.append({"pid": pid, "status": f"totalseg_failed_{e.returncode}"})
+                continue
         ct = sitk.ReadImage(str(ct_path))
-        rec = {"pid": pid}
+        rec = {"pid": pid, "status": "ok"}
         for roi, parts in TS_MAP.items():
             arr = None
             for c in parts:
@@ -239,26 +271,29 @@ def cmd_autoseg(root: Path, device: str, fast: bool) -> None:
             write_mask(arr, ct, outs[roi])
             rec[roi] = int(arr.sum())
         log.append(rec)
-        print(f"{pid}: " + " ".join(f"{k}={v}" for k, v in rec.items() if k != "pid"), flush=True)
+        print(f"{pid}: " + " ".join(f"{k}={v}" for k, v in rec.items() if k not in ("pid", "status")), flush=True)
     if log:
         write_csv(root / "autoseg_log.csv", log)
 
 
 # ---------------------------------------------------------------- splits
-def cmd_splits(root: Path) -> None:
+def cmd_splits(root: Path, ds: dict, name: str) -> None:
     import yaml
-    key = list(csv.DictReader(open(root / "lctsc_id_key.csv")))
+    key = list(csv.DictReader(open(root / ds["key"])))
     have = {p.name[len("patient"):-len("_image.nii.gz")] for p in (root / "images").glob("patient*_image.nii.gz")}
     pids = [int(r["pid"]) for r in key if r["pid"] in have]
-    train = [int(r["pid"]) for r in key if r["pid"] in have and r["split"] == "train"]
-    test = [p for p in pids if p not in train]
     base = {"version": 1, "source_data_root": str(root), "seed": 88, "validation_fraction": 0.2,
             "validation_strategy": "stratified_by_month", "overlap_policy": "month3_test_priority"}
     (root / "split_all_test.yaml").write_text(yaml.safe_dump(
-        {**base, "study_name": "lctsc_all_test", "month1": [], "month2": [], "month3": pids}, sort_keys=False))
-    (root / "split_challenge.yaml").write_text(yaml.safe_dump(
-        {**base, "study_name": "lctsc_challenge", "month1": train, "month2": [], "month3": test}, sort_keys=False))
-    print(f"split_all_test: {len(pids)} test; split_challenge: {len(train)} train / {len(test)} test")
+        {**base, "study_name": f"{name}_all_test", "month1": [], "month2": [], "month3": pids}, sort_keys=False))
+    msg = f"split_all_test: {len(pids)} test"
+    if ds["collection"] == "LCTSC":
+        train = [int(r["pid"]) for r in key if r["pid"] in have and r["split"] == "train"]
+        test = [p for p in pids if p not in train]
+        (root / "split_challenge.yaml").write_text(yaml.safe_dump(
+            {**base, "study_name": "lctsc_challenge", "month1": train, "month2": [], "month3": test}, sort_keys=False))
+        msg += f"; split_challenge: {len(train)} train / {len(test)} test"
+    print(msg)
 
 
 def write_csv(path: Path, rows: List[Dict]) -> None:
@@ -274,13 +309,16 @@ def write_csv(path: Path, rows: List[Dict]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=["download", "convert", "autoseg", "splits"])
+    ap.add_argument("--dataset", default="lctsc", choices=list(DATASETS))
     ap.add_argument("--root", required=True, type=Path)
     ap.add_argument("--device", default="gpu")
     ap.add_argument("--fast", action="store_true", help="TotalSegmentator 3 mm model (CPU fallback)")
     a = ap.parse_args()
     a.root.mkdir(parents=True, exist_ok=True)
-    {"download": lambda: cmd_download(a.root), "convert": lambda: cmd_convert(a.root),
-     "autoseg": lambda: cmd_autoseg(a.root, a.device, a.fast), "splits": lambda: cmd_splits(a.root)}[a.step]()
+    ds = DATASETS[a.dataset]
+    {"download": lambda: cmd_download(a.root, ds), "convert": lambda: cmd_convert(a.root, ds),
+     "autoseg": lambda: cmd_autoseg(a.root, a.device, a.fast),
+     "splits": lambda: cmd_splits(a.root, ds, a.dataset)}[a.step]()
 
 
 if __name__ == "__main__":
