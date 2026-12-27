@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=cord_width
+#SBATCH --partition=hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=03:00:00
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=shaohan@wustl.edu
+set -euo pipefail
+# Native-resolution CT edge check for over-wide cord contours (analysis.cord_width_check)
+# on the Month-3 test patients and on LCTSC. CPU only; reads raw CT/contour paths from
+# the preprocess manifests. Results: <study>/evaluations_floor_corrected/cord_width_check
+#
+# sbatch -p hugo --account=geoffrey_hugo jobs/cord_width_check.job
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+SCRATCH="${SCRATCH:-/scratch/shaohan/contour_QA}"
+STUDIES="${STUDIES:-spinalcord_nsrqa_month_temporal_family_validated_v4 lctsc_spinalcord_zeroshot_v3}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+
+for s in ${STUDIES}; do
+  MAN="${SCRATCH}/${s}/actual_autoseg_preprocessed/manifests/SpinalCord_preprocess_manifest.csv"
+  if [[ ! -f "${MAN}" ]]; then echo "skip ${s}: no manifest"; continue; fi
+  echo "=== ${s}"
+  # shellcheck disable=SC2086
+  python -m analysis.cord_width_check --manifest "${MAN}" --highlight 15,136 \
+    --workers "${SLURM_CPUS_PER_TASK:-4}" ${EXTRA_ARGS} \
+    --output-dir "${SCRATCH}/${s}/evaluations_floor_corrected/cord_width_check"
+done
+echo "Done"
