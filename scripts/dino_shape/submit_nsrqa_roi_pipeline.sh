@@ -33,7 +33,9 @@ set -euo pipefail
 # ARRAY_LIMIT, DESIGN=full for the whole 2x2 instead of the core pair, VERSION (v1),
 # GLOBAL_OFFSET_MAX_MM (opt-in hand cap on the fitted global offset), GLOBAL_OFFSET_RULE=1 (opt-in
 # data-driven cap from training data: offset no larger than the real P95 changed fraction);
-# pass either to prep and train alike.
+# pass either to prep and train alike. MIN_DROPOUT_CASES (opt-in, prep) lowers the minimum number
+# of training cases with a real penetrating missing component that the dropout fit needs (default 8;
+# A_Aorta has 7).
 # SpinalCord uses the coverage-safe large-FOV study (96x128x384, bounding-box centred) and the
 # thin_tubular region-truth profile (see analysis.make_roi_pipeline_configs).
 #   VERSION=v2 STAGE=prep ROI=Heart ...  -> *_v3method_v2 fit, *_family_validated_v2, *_ct_contour_nsrqa_v2
@@ -65,7 +67,7 @@ jobid() { printf '%s' "$1" | cut -d';' -f1; }
 EP_FLAG=(); [[ "${ENDPOINT_CORRUPTION:-0}" == "1" ]] && EP_FLAG=(--endpoint-corruption)
 PRINT_FLAG=(); [[ "${STAGE}" == "train" || "${STAGE}" == "ablate" ]] && PRINT_FLAG=(--print-only)
 # GROUP PROFILE START_CONFIG DATA_STUDY CENTER_METHOD EF_CONFIG EF_DIR FIT_CONFIG FIT_DIR ENDPOINT TRUTH_T MIN_REGION_ML POSITIVE_ML MIN_COMPONENT_ML DEPTHS
-CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
+CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${MIN_DROPOUT_CASES:+--min-dropout-cases "${MIN_DROPOUT_CASES}"} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
 eval "${CFG_VARS}"
 echo "${ROI}: group ${GROUP}, profile ${PROFILE}; truth depth ${TRUTH_T} mm, region core >= ${MIN_REGION_ML} mL, positive >= ${POSITIVE_ML} mL; score depths ${DEPTHS}"
 echo "${ROI}: data ${DATA_STUDY} (crop centre: ${CENTER_METHOD})"
@@ -80,7 +82,7 @@ if [[ "${STAGE}" == "prep" ]]; then
     mv "${FIT_DIR}" "${FIT_DIR}_${STAMP}"
     mv "${V3_STUDY}" "${V3_STUDY}_${STAMP}"
     echo "Moved the previous fit and contour study to *_${STAMP}"
-    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
+    CFG_VARS="$(python -m analysis.make_roi_pipeline_configs --roi "${ROI}" --scratch "${SCRATCH}" --temporal-study "${TEMPORAL_STUDY}" --fit-suffix "${FIT_SUFFIX}" ${GLOBAL_OFFSET_MAX_MM:+--global-offset-max-mm "${GLOBAL_OFFSET_MAX_MM}"} ${GLOBAL_OFFSET_RULE:+--global-offset-cap-rule} ${MIN_DROPOUT_CASES:+--min-dropout-cases "${MIN_DROPOUT_CASES}"} ${EP_FLAG[@]+"${EP_FLAG[@]}"} ${PRINT_FLAG[@]+"${PRINT_FLAG[@]}"})"
     eval "${CFG_VARS}"
   fi
   mkdir -p "${AUDIT_DIR}" "${V3_STUDY}/logs"

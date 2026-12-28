@@ -87,6 +87,10 @@ def main() -> None:
                     help="data-driven cap on the global offset, from training data only: the largest magnitude "
                          "whose median realized changed fraction on the training masks stays within the real "
                          "P95 changed_fraction_gt; pinned at the 1-voxel floor if even that is too large")
+    ap.add_argument("--min-dropout-cases", type=int, default=None,
+                    help="opt-in: minimum number of training cases with a real penetrating missing component "
+                         "the dropout fit needs (fit template default 8). For ROIs whose autoseg rarely "
+                         "under-segments (A_Aorta: 7)")
     ap.add_argument("--no-data-override", action="store_true",
                     help="use --temporal-study even for ROIs listed in DATA_STUDY_BY_ROI")
     ap.add_argument("--endpoint-corruption", action="store_true",
@@ -158,6 +162,10 @@ def main() -> None:
     fit.setdefault("dropout_component_calibration", {}).update(
         {"region_search": "priority_flood", "removed_fraction_relative_tolerance": 0.5,
          "seed_on_largest_component": True, "max_extra_remaining_components": 0})
+    if args.min_dropout_cases is not None:
+        if args.min_dropout_cases < 5:
+            raise SystemExit("--min-dropout-cases below 5 leaves too few cases for the p10/p90 targets")
+        fit["dropout_component_calibration"]["minimum_component_cases"] = int(args.min_dropout_cases)
     if args.global_offset_max_mm is not None:
         lo = float(fit["parameter_limits"]["global_mm"][0])
         fit["parameter_limits"]["global_mm"] = [lo, float(args.global_offset_max_mm)]
