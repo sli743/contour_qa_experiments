@@ -1,0 +1,31 @@
+#!/bin/bash
+#SBATCH --job-name=small_roi_audit
+#SBATCH -p hugo
+#SBATCH --account=geoffrey_hugo
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=shaohan@wustl.edu
+#SBATCH --output=slurm-small_roi_audit-%j.out
+#SBATCH --error=slurm-small_roi_audit-%j.err
+
+set -euo pipefail
+
+# Small-ROI step 0: size, real error, error location, crop and grid (CPU, minutes)
+#   sbatch jobs/small_roi_audit.job                  # Carina
+#   ROI=Bronchus sbatch jobs/small_roi_audit.job
+# Output: ${OUTPUT_DIR}/report.md, small_roi_audit_per_case.csv
+
+PROJECT_ROOT="${PROJECT_ROOT:-/home/shaohan/contour_qa_experiments}"
+ROI="${ROI:-Carina}"
+OUTPUT_DIR="${OUTPUT_DIR:-/scratch/shaohan/contour_QA/${ROI,,}_small_roi_audit_v1}"
+RAW_DATA_ROOT="${RAW_DATA_ROOT:-/home/shaohan/radformation-data/data}"
+
+cd "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/scripts/dino_shape/activate_3dino_env.sh"
+export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
+
+python -m analysis.small_roi_audit --roi "${ROI}" \
+  --raw-data-root "${RAW_DATA_ROOT}" --output-dir "${OUTPUT_DIR}" \
+  --workers "${SLURM_CPUS_PER_TASK:-8}"
