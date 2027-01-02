@@ -60,8 +60,12 @@ PROFILE_SETTINGS = {
 
 # Region-truth profile where the registry's corruption profile does not fit: the registry
 # lumps SpinalCord with the branching airways (thin_branching), but for region truth it is
-# a single unbranched tube. Other thin_branching ROIs stay unsupported.
-REGION_PROFILE_BY_ROI = {"SpinalCord": "thin_tubular"}
+# a single unbranched tube. Carina (2027-01-02 audit, carina_small_roi_audit_v1): ~13 mL of
+# distal trachea + both main bronchi (15-20 mm airways, ~60x29x48 mm); its real errors are
+# 20-30 mm end segments (extra 4-10 mL), so the medium_tubular truth (3 mm core, 0.5 mL
+# positive) fits. Run as a 1.5 mm negative control: flags are clinician-shortened carinas.
+# Other thin_branching ROIs (Bronchus, brachial plexus) stay unsupported.
+REGION_PROFILE_BY_ROI = {"SpinalCord": "thin_tubular", "Carina": "medium_tubular"}
 
 # ROIs whose all-ROI temporal crops clip the structure: use a coverage-safe study with the
 # same month-temporal split instead (data paths, Month3 autoseg crops) and its centring.
